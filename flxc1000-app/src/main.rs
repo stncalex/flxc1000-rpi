@@ -513,8 +513,12 @@ async fn main() {
             "UDS request"
         );
 
-        // Trigger communication light show
-        shared.signal_diagnostic_activity();
+        // Exclude periodic TesterPresent requests from the communication animation.
+        if let Some(&sid) = req.data.first() {
+            if sid != 0x3E {
+                shared.signal_diagnostic_activity();
+            }
+        }
 
         let now = ace_now(&boot_time);
         shared
