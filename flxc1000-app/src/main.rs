@@ -16,6 +16,7 @@ use std::fs;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, Sender};
 
@@ -134,8 +135,6 @@ impl SharedState {
     }
 
     fn led_cascade_test(&self) {
-        self.routine_status.store(ROUTINE_RUNNING, Ordering::SeqCst);
-
         self.all_leds_off();
 
         // Light 24 LEDs progressively at 50ms intervals to keep the SelfTest duration close to the original 1.5 sec.
@@ -150,15 +149,30 @@ impl SharedState {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // Hold all LEDs on for 500ms, preserving the original SelfTest behaviour.
-        std::thread::sleep(Duration::from_millis(500));
+        // Hold all LEDs on for 500ms while checking for cancellation.
+        for _ in 0..10 {
+            if self.routine_status.load(Ordering::SeqCst) == ROUTINE_ABORTED {
+                self.all_leds_off();
+                tracing::info!("SelfTest aborted during final hold.");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         self.all_leds_off();
 
-        self.routine_status
-            .store(ROUTINE_COMPLETED, Ordering::SeqCst);
-
-        tracing::info!("RGB SelfTest cascade completed");
+        if self
+            .routine_status
+            .compare_exchange(
+                ROUTINE_RUNNING,
+                ROUTINE_COMPLETED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            tracing::info!("RGB SelfTest cascade completed");
+        }
     }
 }
 
@@ -168,6 +182,7 @@ impl SharedState {
 
 struct AppHandler {
     shared: Arc<SharedState>,
+    self_test_thread: Option<JoinHandle<()>>,
 }
 
 impl ServerHandler for AppHandler {
@@ -247,27 +262,48 @@ impl ServerHandler for AppHandler {
             // Start (0x01) — spawn LED cascade on a background thread
             (0x01, 0x1001) => {
                 let status = self.shared.routine_status.load(Ordering::SeqCst);
+
                 if status == ROUTINE_RUNNING {
                     return Err(BuiltinNrc::RequestSequenceError);
                 }
+
+                // Prevent overlapping SelfTest workers.
+                if let Some(thread) = &self.self_test_thread {
+                    if !thread.is_finished() {
+                        return Err(BuiltinNrc::RequestSequenceError);
+                    }
+                }
+
+                self.shared
+                    .routine_status
+                    .compare_exchange(status, ROUTINE_RUNNING, Ordering::SeqCst, Ordering::SeqCst)
+                    .map_err(|_| BuiltinNrc::RequestSequenceError)?;
+
                 tracing::info!("RoutineControl SelfTest Start - 24-LED cascade on GPIO18");
+
                 let shared = Arc::clone(&self.shared);
-                std::thread::spawn(move || {
+
+                self.self_test_thread = Some(std::thread::spawn(move || {
                     shared.led_cascade_test();
-                });
-                buf[0] = ROUTINE_RUNNING; // routine accepted, running
+                }));
+
+                buf[0] = ROUTINE_RUNNING;
                 Ok(1)
             }
             // Stop (0x02) — abort running routine
             (0x02, 0x1001) => {
-                let status = self.shared.routine_status.load(Ordering::SeqCst);
-                if status != ROUTINE_RUNNING {
-                    return Err(BuiltinNrc::RequestSequenceError);
-                }
-                tracing::info!("RoutineControl SelfTest Stop — aborting");
                 self.shared
                     .routine_status
-                    .store(ROUTINE_ABORTED, Ordering::SeqCst);
+                    .compare_exchange(
+                        ROUTINE_RUNNING,
+                        ROUTINE_ABORTED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .map_err(|_| BuiltinNrc::RequestSequenceError)?;
+
+                tracing::info!("RoutineControl SelfTest Stop - aborting");
+
                 buf[0] = ROUTINE_ABORTED;
                 Ok(1)
             }
@@ -478,6 +514,7 @@ async fn main() {
 
     let handler = AppHandler {
         shared: Arc::clone(&shared),
+        self_test_thread: None,
     };
 
     let mut server = UdsServer::new(
@@ -662,5 +699,143 @@ async fn monitor_ethernet(shared: Arc<SharedState>, iface: String) {
         }
 
         tokio::time::sleep(Duration::from_millis(ETHERNET_POLL_INTERVAL_MS)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_handler() -> AppHandler {
+        AppHandler {
+            shared: Arc::new(SharedState {
+                pending_reset: AtomicU8::new(RESET_NONE),
+                session_type: AtomicU8::new(0x01),
+                routine_status: AtomicU8::new(ROUTINE_IDLE),
+                diagnostic_activity: AtomicBool::new(false),
+                ethernet_connected: AtomicBool::new(false),
+                vin: Mutex::new(*VIN),
+                dtcs: Mutex::new(vec![]),
+                rgb_led_mask: AtomicU32::new(0),
+                led_pulse_requests: AtomicU64::new(0),
+                flux_capacitor_power: 1210,
+                last_error: Mutex::new(None),
+                oled_tx: Mutex::new(None),
+            }),
+            self_test_thread: None,
+        }
+    }
+
+    #[test]
+    fn self_test_start_sets_running_immediately() {
+        let mut handler = test_handler();
+        let mut buf = [0u8; 8];
+
+        let result = handler.routine_control(0x1001, 0x01, &[], &mut buf);
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(buf[0], ROUTINE_RUNNING);
+
+        handler
+            .routine_control(0x1001, 0x03, &[], &mut buf)
+            .unwrap();
+
+        assert_eq!(buf[0], ROUTINE_RUNNING);
+
+        let result = handler.routine_control(0x1001, 0x01, &[], &mut buf);
+
+        assert!(matches!(result, Err(BuiltinNrc::RequestSequenceError)));
+
+        handler
+            .routine_control(0x1001, 0x02, &[], &mut buf)
+            .unwrap();
+
+        handler.self_test_thread.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn self_test_immediate_stop_and_restart() {
+        let mut handler = test_handler();
+        let mut buf = [0u8; 8];
+
+        // Start the SelfTest.
+        handler
+            .routine_control(0x1001, 0x01, &[], &mut buf)
+            .unwrap();
+
+        // Stop immediately.
+        let result = handler.routine_control(0x1001, 0x02, &[], &mut buf);
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(buf[0], ROUTINE_ABORTED);
+
+        // Wait for the worker to finish.
+        handler.self_test_thread.take().unwrap().join().unwrap();
+
+        // Verify that ABORTED was not overwritten.
+        handler
+            .routine_control(0x1001, 0x03, &[], &mut buf)
+            .unwrap();
+
+        assert_eq!(buf[0], ROUTINE_ABORTED);
+
+        // Verify that the LED mask was cleared.
+        assert_eq!(handler.shared.rgb_led_mask.load(Ordering::SeqCst), 0);
+
+        // Start another SelfTest.
+        let result = handler.routine_control(0x1001, 0x01, &[], &mut buf);
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(buf[0], ROUTINE_RUNNING);
+
+        // Clean up the second worker.
+        handler
+            .routine_control(0x1001, 0x02, &[], &mut buf)
+            .unwrap();
+
+        handler.self_test_thread.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn self_test_stop_during_final_hold() {
+        let mut handler = test_handler();
+        let mut buf = [0u8; 8];
+
+        handler
+            .routine_control(0x1001, 0x01, &[], &mut buf)
+            .unwrap();
+
+        // Wait until all 24 LEDs are enabled.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+
+        while handler.shared.rgb_led_mask.load(Ordering::SeqCst) != 0x00FF_FFFF {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "SelfTest did not reach the final LED state"
+            );
+
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Allow the worker to enter the final hold.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Stop the SelfTest during the hold.
+        handler
+            .routine_control(0x1001, 0x02, &[], &mut buf)
+            .unwrap();
+
+        assert_eq!(buf[0], ROUTINE_ABORTED);
+
+        handler.self_test_thread.take().unwrap().join().unwrap();
+
+        // Verify that completion did not overwrite ABORTED.
+        handler
+            .routine_control(0x1001, 0x03, &[], &mut buf)
+            .unwrap();
+
+        assert_eq!(buf[0], ROUTINE_ABORTED);
+
+        assert_eq!(handler.shared.rgb_led_mask.load(Ordering::SeqCst), 0);
     }
 }
