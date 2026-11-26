@@ -51,6 +51,8 @@ pub fn spawn_status_task(shared: Arc<SharedState>) {
         match run(Arc::clone(&shared)) {
             Ok(()) => break,
             Err(e) => {
+                shared.set_last_error(format!("RGB: {e}"));
+
                 tracing::warn!("RGB error: {}. Retrying in 5 seconds.", e);
 
                 thread::sleep(Duration::from_secs(5));

@@ -594,6 +594,13 @@ async fn main() {
 
         tracing::debug!(data = format_args!("{:02X?}", &response), "UDS response");
 
+        // Report negative diagnostic responses on the OLED.
+        if let [0x7F, sid, nrc, ..] = response.as_slice() {
+            if *nrc != 0x78 {
+                shared.set_last_error(format!("UDS SID {:02X} NRC {:02X}", sid, nrc));
+            }
+        }
+
         if let Err(e) = req.response_tx.send(response).await {
             shared.set_last_error(format!("UDS response: {e}"));
             tracing::error!("Failed to send UDS response: {}", e);
