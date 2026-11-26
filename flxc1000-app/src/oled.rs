@@ -1,3 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Copyright (c) Contributors to the Eclipse Foundation
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 use super::SharedState;
 use embedded_graphics::{
     mono_font::{ascii::FONT_6X10, MonoTextStyleBuilder},
@@ -7,7 +20,12 @@ use embedded_graphics::{
 };
 use rppal::i2c::I2c;
 use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
-use std::{fmt::Debug, sync::Arc, thread, time::Duration};
+use std::{
+    fmt::Debug,
+    sync::{atomic::Ordering, Arc},
+    thread,
+    time::Duration,
+};
 use tokio::sync::mpsc::Receiver;
 
 const OLED_ADDRESS: u8 = 0x3C;
@@ -43,32 +61,38 @@ impl OledState {
 }
 
 pub fn spawn_status_task(shared: Arc<SharedState>, mut receiver: Receiver<OledEvent>) {
-    thread::spawn(move || loop {
-        match run(Arc::clone(&shared), &mut receiver) {
-            Ok(()) => break,
-            Err(e) => {
-                tracing::warn!("OLED error: {}. Retrying initialization...", e);
-                thread::sleep(Duration::from_secs(2));
+    thread::spawn(move || {
+        log_i2c_diagnostics();
+
+        loop {
+            match run(Arc::clone(&shared), &mut receiver) {
+                Ok(()) => break,
+                Err(e) => {
+                    tracing::warn!("OLED error: {}. Retrying initialization...", e);
+                    thread::sleep(Duration::from_secs(2));
+                }
             }
         }
     });
 }
 
-fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(), String> {
+fn log_i2c_diagnostics() {
     match std::fs::read("/proc/device-tree/soc/i2c@7e804000/status") {
         Ok(bytes) => {
             let status = String::from_utf8_lossy(&bytes);
-            tracing::debug!("I2C status: {}", status.trim_end_matches('\0'));
+            tracing::debug!("I2C status:{}", status.trim_end_matches('\0'));
         }
         Err(e) => {
-            tracing::warn!("Could not read I2C status: {}", e);
+            tracing::debug!("Could not read I2C status: {}", e);
         }
     }
 
     for path in ["/dev/i2c-0", "/dev/i2c-1", "/dev/i2c-3"] {
         tracing::debug!("{} exists: {}", path, std::path::Path::new(path).exists());
     }
+}
 
+fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(), String> {
     let mut i2c = None;
     let mut last_error = String::new();
 
@@ -106,7 +130,7 @@ fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(
     let mut state = OledState {
         power: shared.flux_capacitor_power,
         last_error: shared.last_error.lock().ok().and_then(|e| e.clone()),
-        ethernet_connected: crate::rgb::ethernet_connected(),
+        ethernet_connected: shared.ethernet_connected.load(Ordering::Relaxed),
     };
 
     // Draw the initial OLED screen once.
@@ -131,7 +155,7 @@ fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(
             state.last_error = error.clone();
         }
 
-        state.ethernet_connected = crate::rgb::ethernet_connected();
+        state.ethernet_connected = shared.ethernet_connected.load(Ordering::Relaxed);
 
         // Render only if the final display state changed.
         if state != previous {
@@ -167,7 +191,8 @@ where
     };
 
     let lines = [
-        format!("FLXC v{}", short(version, 14)),
+        "FLXC1000".to_owned(),
+        format_version(version),
         format!("Power {}", power),
         format!("Err {}", short(&err, 17)),
         format!("Eth {}", eth),
@@ -182,6 +207,40 @@ where
     Ok(())
 }
 
+fn format_version(version: &str) -> String {
+    const WIDTH: usize = 21;
+    const DIRTY: &str = "-dirty";
+
+    if version.chars().count() <= WIDTH {
+        return version.to_owned();
+    }
+
+    let (clean, dirty) = match version.strip_suffix(DIRTY) {
+        Some(clean) => (clean, DIRTY),
+        None => (version, ""),
+    };
+    let available = WIDTH - dirty.len();
+
+    // Git describe appends a commit count and a g-prefixed hash to the tag.
+    if let Some((tag_and_count, commit)) = clean.rsplit_once('-') {
+        if let Some((_, count)) = tag_and_count.rsplit_once('-') {
+            let is_count = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
+            let is_commit = commit.strip_prefix('g').is_some_and(|hash| {
+                !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+
+            if is_count && is_commit {
+                if count.len() + 1 + commit.len() <= available {
+                    return format!("{count}-{commit}{dirty}");
+                }
+                return format!("{}{dirty}", short(commit, available));
+            }
+        }
+    }
+
+    format!("{}{dirty}", short(clean, available))
+}
+
 fn short(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -193,6 +252,55 @@ fn fmt_err<E: Debug>(context: &'static str) -> impl FnOnce(E) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_versions_fit_unchanged() {
+        assert_eq!(format_version("ae3b3e0"), "ae3b3e0");
+        assert_eq!(
+            format_version("123456789012345678901"),
+            "123456789012345678901"
+        );
+        assert_eq!(
+            format_version("1234567890123456789012"),
+            "123456789012345678901"
+        );
+    }
+
+    #[test]
+    fn tagged_versions_fit_unchanged() {
+        assert_eq!(format_version("v1.2.3"), "v1.2.3");
+        assert_eq!(format_version("v1.2.3-12-gae3b3e0"), "v1.2.3-12-gae3b3e0");
+    }
+
+    #[test]
+    fn long_tagged_versions_keep_the_commit() {
+        assert_eq!(
+            format_version("long-release-tag-42-gae3b3e0"),
+            "42-gae3b3e0"
+        );
+        assert_eq!(
+            format_version("long-release-tag-123456-gae3b3e012345678"),
+            "gae3b3e012345678"
+        );
+    }
+
+    #[test]
+    fn dirty_versions_keep_the_suffix() {
+        assert_eq!(format_version("ae3b3e0-dirty"), "ae3b3e0-dirty");
+        assert_eq!(
+            format_version("long-release-tag-42-gae3b3e0-dirty"),
+            "42-gae3b3e0-dirty"
+        );
+        assert_eq!(
+            format_version("long-release-tag-42-g12345678901234567890-dirty"),
+            "g12345678901234-dirty"
+        );
+    }
+
+    #[test]
+    fn unknown_version_fits_unchanged() {
+        assert_eq!(format_version("unknown"), "unknown");
+    }
 
     #[test]
     fn oled_event_updates_cached_state() {

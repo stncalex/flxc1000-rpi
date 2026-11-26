@@ -12,3 +12,6 @@ enable_uart=1
 
 # GPU memory (minimum safe value — 16 causes start.elf boot failure)
 gpu_mem=64
+
+# Enable I2C on GPIO2 (SDA) and GPIO3 (SCL) for the SSD1306 OLED
+dtparam=i2c_arm=on

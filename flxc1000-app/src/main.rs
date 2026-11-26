@@ -48,6 +48,8 @@ const ROUTINE_RUNNING: u8 = 0x01;
 const ROUTINE_COMPLETED: u8 = 0x02;
 const ROUTINE_ABORTED: u8 = 0x03;
 
+const ETHERNET_POLL_INTERVAL_MS: u64 = 250;
+
 // Hardcoded test DTCs
 const DTC_CODE1: [u8; 3] = [0x01, 0xE2, 0x40]; // 0x01E240
 const DTC_CODE2: [u8; 3] = [0x03, 0x94, 0x47]; // 0x039447
@@ -73,6 +75,7 @@ struct SharedState {
     rgb_led_mask: AtomicU32,
     led_pulse_requests: AtomicU64,
     diagnostic_activity: AtomicBool,
+    ethernet_connected: AtomicBool,
 
     flux_capacitor_power: i32,
     last_error: Mutex<Option<String>>,
@@ -135,7 +138,7 @@ impl SharedState {
 
         self.all_leds_off();
 
-        // Light logical LEDs 1-> 24 progressively.
+        // Light 24 LEDs progressively at 50ms intervals to keep the SelfTest duration close to the original 1.5 sec.
         for i in 0..24 {
             if self.routine_status.load(Ordering::SeqCst) == ROUTINE_ABORTED {
                 tracing::info!("SelfTest aborted during cascade");
@@ -144,7 +147,7 @@ impl SharedState {
             }
 
             self.set_led(i, true);
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         // Hold all LEDs on for 500ms, preserving the original SelfTest behaviour.
@@ -431,7 +434,7 @@ async fn main() {
     );
 
     // Bring up networking via /etc/network/interfaces (static link-local, carrier-independent)
-    configure_network().await;
+    let eth_interface = configure_network().await;
 
     let mac = get_mac_address();
     tracing::info!(
@@ -453,6 +456,7 @@ async fn main() {
         session_type: AtomicU8::new(0x01),
         routine_status: AtomicU8::new(ROUTINE_IDLE),
         diagnostic_activity: AtomicBool::new(false),
+        ethernet_connected: AtomicBool::new(ethernet_connected(&eth_interface)),
         vin: Mutex::new(*VIN),
         dtcs: Mutex::new(vec![
             Dtc {
@@ -488,6 +492,9 @@ async fn main() {
 
     // Make the sender available to application handlers.
     *shared.oled_tx.lock().unwrap() = Some(oled_tx);
+
+    // Monitor Ethernet connectivity independently of the hardware threads.
+    tokio::spawn(monitor_ethernet(Arc::clone(&shared), eth_interface));
 
     // Start the OLED thread with its event receiver.
     oled::spawn_status_task(Arc::clone(&shared), oled_rx);
@@ -560,7 +567,7 @@ async fn main() {
     }
 }
 
-async fn configure_network() {
+async fn configure_network() -> String {
     // Wait for USB-Ethernet to enumerate (RPi3 B+ LAN7515 takes a few seconds)
     let iface = wait_for_eth_interface().await;
 
@@ -592,6 +599,8 @@ async fn configure_network() {
     }
 
     tracing::info!("Network configured: 169.254.16.1/16 on {}", iface);
+
+    iface
 }
 
 // Wait up to 10 s for a non-loopback network interface in /sys/class/net.
@@ -613,4 +622,41 @@ async fn wait_for_eth_interface() -> String {
     }
     tracing::warn!("No network interface found after 10s, defaulting to eth0");
     "eth0".to_string()
+}
+
+// Check the carrier status of the selected network interface.
+fn ethernet_connected(iface: &str) -> bool {
+    let path = format!("/sys/class/net/{iface}/carrier");
+
+    std::fs::read_to_string(path)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+}
+
+async fn monitor_ethernet(shared: Arc<SharedState>, iface: String) {
+    loop {
+        let connected = ethernet_connected(&iface);
+
+        let previous = shared.ethernet_connected.swap(connected, Ordering::Relaxed);
+
+        if previous != connected {
+            tracing::info!("Ethernet link changed: {}", connected);
+
+            if let Ok(sender) = shared.oled_tx.lock() {
+                if let Some(sender) = sender.as_ref() {
+                    match sender.try_send(oled::OledEvent::EthernetChanged(connected)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // A queued event will trigger a refresh.
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::debug!("OLED event channel is closed");
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(ETHERNET_POLL_INTERVAL_MS)).await;
+    }
 }

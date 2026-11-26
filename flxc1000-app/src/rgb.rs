@@ -1,3 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Copyright (c) Contributors to the Eclipse Foundation
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 use rs_ws281x::{ChannelBuilder, ControllerBuilder, StripType};
 // Imports 3 things from the library we use
 // ControllerBuilder   - creates the overall LED controller
@@ -27,6 +40,11 @@ const LED_PULSE_DURATION_MS: u64 = 150;
 
 // Brightness levels repeated across the three 8-LED sticks.
 const LEVELS: [u8; 8] = [80, 105, 130, 155, 180, 205, 230, 255];
+
+// Convert RGB values to the BGRW format expected by rs_ws281x.
+fn rgb(r: u8, g: u8, b: u8) -> [u8; 4] {
+    [b, g, r, 0]
+}
 
 pub fn spawn_status_task(shared: Arc<SharedState>) {
     thread::spawn(move || {
@@ -78,30 +96,11 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     let mut pulse_until: Option<std::time::Instant> = None;
 
     loop {
-        let connected = ethernet_connected();
-
-        // Notify the OLED only when Ethernet connectivity changes.
-        if last_connected != Some(connected) {
-            let sender = shared.oled_tx.lock().ok().and_then(|guard| guard.clone());
-
-            if let Some(sender) = sender {
-                match sender.try_send(crate::oled::OledEvent::EthernetChanged(connected)) {
-                    Ok(()) => {}
-
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        // A queued event will trigger a refresh from the latest state.
-                    }
-
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        tracing::debug!("OLED event channel is closed");
-                    }
-                }
-            }
-        }
+        let now = std::time::Instant::now();
+        let connected = shared.ethernet_connected.load(Ordering::Relaxed);
 
         let diagnostic_active = shared.diagnostic_activity.load(Ordering::Relaxed);
         let mut mask = shared.rgb_led_mask.load(Ordering::SeqCst);
-        let now = std::time::Instant::now();
         let self_test_active =
             shared.routine_status.load(Ordering::SeqCst) == super::ROUTINE_RUNNING;
 
@@ -146,7 +145,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             } else if !connected {
                 // Ethernet disconnected: solid red.
                 for led in controller.leds_mut(0).iter_mut() {
-                    *led = [0, 0, 255, 0];
+                    *led = rgb(255, 0, 0);
                 }
 
                 next_animation_update = now + Duration::from_millis(ANIMATION_DELAY_MS);
@@ -178,7 +177,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             // Show the diagnostic LED pulse on the physical RGB channel.
             // SelfTest and Ethernet-disconnected status retain priority.
             if connected && !self_test_active && pulse_until.is_some() {
-                controller.leds_mut(0)[0] = [0, 255, 0, 0];
+                controller.leds_mut(0)[0] = rgb(0, 255, 0);
             }
 
             last_connected = Some(connected);
@@ -203,7 +202,7 @@ fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> 
 
     // Soft background glow
     for led in leds.iter_mut() {
-        *led = [5, 15, 30, 0];
+        *led = rgb(5, 15, 30);
     }
 
     // Pulse on all three branches
@@ -217,7 +216,7 @@ fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> 
             base + position
         };
 
-        leds[current] = [120, 220, 255, 0];
+        leds[current] = rgb(120, 220, 255);
 
         if position >= 1 {
             let trail_1 = if branch == 2 {
@@ -226,7 +225,7 @@ fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> 
                 base + position - 1
             };
 
-            leds[trail_1] = [50, 120, 200, 0];
+            leds[trail_1] = rgb(50, 120, 200);
         }
 
         if position >= 2 {
@@ -236,16 +235,16 @@ fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> 
                 base + position - 2
             };
 
-            leds[trail_2] = [15, 45, 90, 0];
+            leds[trail_2] = rgb(15, 45, 90);
         }
     }
 
     // When the pulse reaches the center,
     // make the three center LEDs flash brighter
     if position == BRANCH_LENGTH - 1 {
-        leds[7] = [180, 255, 255, 0];
-        leds[15] = [180, 255, 255, 0];
-        leds[16] = [180, 255, 255, 0];
+        leds[7] = rgb(180, 255, 255);
+        leds[15] = rgb(180, 255, 255);
+        leds[16] = rgb(180, 255, 255);
     }
 
     Ok(())
@@ -259,7 +258,7 @@ fn render_flux_communication(
 
     // Dark blue background
     for led in leds.iter_mut() {
-        *led = [3, 10, 20, 0];
+        *led = rgb(3, 10, 20);
     }
 
     for branch in 0..BRANCH_COUNT {
@@ -273,7 +272,7 @@ fn render_flux_communication(
         };
 
         // Bright communication pulse
-        leds[current] = [180, 255, 255, 0];
+        leds[current] = rgb(180, 255, 255);
 
         // First trail LED
         if position >= 1 {
@@ -283,7 +282,7 @@ fn render_flux_communication(
                 base + position - 1
             };
 
-            leds[trail_1] = [80, 200, 255, 0];
+            leds[trail_1] = rgb(80, 200, 255);
         }
 
         // Second trail LED
@@ -294,44 +293,18 @@ fn render_flux_communication(
                 base + position - 2
             };
 
-            leds[trail_2] = [30, 90, 160, 0];
+            leds[trail_2] = rgb(30, 90, 160);
         }
     }
 
     // Bright center flash
     if position == BRANCH_LENGTH - 1 {
-        leds[7] = [255, 255, 255, 0];
-        leds[15] = [255, 255, 255, 0];
-        leds[16] = [255, 255, 255, 0];
+        leds[7] = rgb(255, 255, 255);
+        leds[15] = rgb(255, 255, 255);
+        leds[16] = rgb(255, 255, 255);
     }
 
     Ok(())
-}
-
-pub(crate) fn ethernet_connected() -> bool {
-    let interfaces = match std::fs::read_dir("/sys/class/net") {
-        Ok(entries) => entries,
-        Err(_) => return false,
-    };
-
-    for entry in interfaces.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-
-        if name == "lo" {
-            continue;
-        }
-
-        let carrier_path = entry.path().join("carrier");
-
-        if let Ok(value) = std::fs::read_to_string(carrier_path) {
-            if value.trim() == "1" {
-                return true;
-            }
-        }
-    }
-
-    false
 }
 
 // For future implementation that will happen soon.
@@ -342,9 +315,9 @@ fn render_self_test_bar(controller: &mut rs_ws281x::Controller, mask: u32) {
         let enabled = (mask & (1u32 << i)) != 0;
 
         *led = if enabled {
-            [0, LEVELS[i], 0, 0]
+            rgb(0, LEVELS[i], 0)
         } else {
-            [0; 4]
+            rgb(0, 0, 0)
         };
     }
 }
@@ -377,9 +350,9 @@ fn render_self_test_main(controller: &mut rs_ws281x::Controller, mask: u32) {
         let enabled = (mask & (1u32 << i)) != 0;
 
         *led = if enabled {
-            [0, LEVELS[i % 8], 0, 0]
+            rgb(0, LEVELS[i % 8], 0)
         } else {
-            [0; 4]
+            rgb(0, 0, 0)
         };
     }
 }
