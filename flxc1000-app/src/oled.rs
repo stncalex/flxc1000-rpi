@@ -30,6 +30,37 @@ use tokio::sync::mpsc::Receiver;
 
 const OLED_ADDRESS: u8 = 0x3C;
 
+const INITIAL_RETRY_DELAY_SECS: u64 = 2;
+const MAX_RETRY_DELAY_SECS: u64 = 60;
+
+struct RetryBackoff {
+    delay_secs: u64,
+}
+
+impl RetryBackoff {
+    fn new() -> Self {
+        Self {
+            delay_secs: INITIAL_RETRY_DELAY_SECS,
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = Duration::from_secs(self.delay_secs);
+
+        self.delay_secs = (self.delay_secs * 2).min(MAX_RETRY_DELAY_SECS);
+
+        delay
+    }
+
+    fn is_initial(&self) -> bool {
+        self.delay_secs == INITIAL_RETRY_DELAY_SECS
+    }
+
+    fn reset(&mut self) {
+        self.delay_secs = INITIAL_RETRY_DELAY_SECS;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OledEvent {
     LastErrorChanged(String),
@@ -64,12 +95,30 @@ pub fn spawn_status_task(shared: Arc<SharedState>, mut receiver: Receiver<OledEv
     thread::spawn(move || {
         log_i2c_diagnostics();
 
+        let mut backoff = RetryBackoff::new();
+
         loop {
-            match run(Arc::clone(&shared), &mut receiver) {
+            match run(Arc::clone(&shared), &mut receiver, &mut backoff) {
                 Ok(()) => break,
                 Err(e) => {
-                    tracing::warn!("OLED error: {}. Retrying initialization...", e);
-                    thread::sleep(Duration::from_secs(2));
+                    let first_failure = backoff.is_initial();
+                    let delay = backoff.next_delay();
+
+                    if first_failure {
+                        tracing::warn!(
+                            "OLED error: {}. Retrying in {} seconds.",
+                            e,
+                            delay.as_secs()
+                        );
+                    } else {
+                        tracing::debug!(
+                            "OLED retry failed: {}. Retrying in {} seconds.",
+                            e,
+                            delay.as_secs()
+                        );
+                    }
+
+                    thread::sleep(delay);
                 }
             }
         }
@@ -92,7 +141,11 @@ fn log_i2c_diagnostics() {
     }
 }
 
-fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(), String> {
+fn run(
+    shared: Arc<SharedState>,
+    receiver: &mut Receiver<OledEvent>,
+    backoff: &mut RetryBackoff,
+) -> Result<(), String> {
     let mut i2c = None;
     let mut last_error = String::new();
 
@@ -107,7 +160,7 @@ fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(
                 last_error = e.to_string();
 
                 if attempt == 1 || attempt % 10 == 0 {
-                    tracing::warn!("Waiting for I2C, attempt {}/50: {}", attempt, e);
+                    tracing::debug!("Waiting for I2C, attempt {}/50: {}", attempt, e);
                 }
 
                 thread::sleep(Duration::from_millis(200));
@@ -124,8 +177,6 @@ fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(
 
     display.init().map_err(fmt_err("init oled"))?;
 
-    tracing::info!("OLED initialized successfully");
-
     // Initialize the cached display state.
     let mut state = OledState {
         power: shared.flux_capacitor_power,
@@ -136,6 +187,11 @@ fn run(shared: Arc<SharedState>, receiver: &mut Receiver<OledEvent>) -> Result<(
     // Draw the initial OLED screen once.
     draw_status(&mut display, &state)?;
     display.flush().map_err(fmt_err("flush oled"))?;
+
+    // Reset the retry delay after succesful display initialization.
+    backoff.reset();
+
+    tracing::info!("OLED initialized successfully");
 
     // Wait for events instead of redrawing every 500 ms.
 
@@ -407,5 +463,56 @@ mod tests {
         state.last_error = latest_error;
 
         assert_eq!(state.last_error.as_deref(), Some("New error"));
+    }
+
+    #[test]
+    fn retry_backoff_doubles_delay() {
+        let mut backoff = RetryBackoff::new();
+
+        for expected in [2, 4, 8, 16, 32] {
+            assert_eq!(backoff.next_delay(), Duration::from_secs(expected));
+        }
+    }
+
+    #[test]
+    fn retry_backoff_caps_at_maximum() {
+        let mut backoff = RetryBackoff::new();
+
+        for _ in 0..5 {
+            backoff.next_delay();
+        }
+
+        for _ in 0..10 {
+            assert_eq!(backoff.next_delay(), Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn retry_backoff_resets_after_recovery() {
+        let mut backoff = RetryBackoff::new();
+
+        for _ in 0..10 {
+            backoff.next_delay();
+        }
+
+        backoff.reset();
+
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn retry_backoff_detects_first_failure() {
+        let mut backoff = RetryBackoff::new();
+
+        assert!(backoff.is_initial());
+
+        backoff.next_delay();
+
+        assert!(!backoff.is_initial());
+
+        backoff.reset();
+
+        assert!(backoff.is_initial());
     }
 }
