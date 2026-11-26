@@ -47,12 +47,18 @@ fn rgb(r: u8, g: u8, b: u8) -> [u8; 4] {
 }
 
 pub fn spawn_status_task(shared: Arc<SharedState>) {
-    thread::spawn(move || {
-        if let Err(e) = run(shared) {
-            tracing::warn!("RGB status disabled: {}", e);
+    thread::spawn(move || loop {
+        match run(Arc::clone(&shared)) {
+            Ok(()) => break,
+            Err(e) => {
+                tracing::warn!("RGB error: {}. Retrying in 5 seconds.", e);
+
+                thread::sleep(Duration::from_secs(5));
+            }
         }
     });
 }
+
 fn run(shared: Arc<SharedState>) -> Result<(), String> {
     let mut controller = ControllerBuilder::new()
         .freq(800_000)
