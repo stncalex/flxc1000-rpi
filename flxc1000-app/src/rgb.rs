@@ -46,19 +46,27 @@ fn rgb(r: u8, g: u8, b: u8) -> [u8; 4] {
     [b, g, r, 0]
 }
 
-pub fn spawn_status_task(shared: Arc<SharedState>) {
-    thread::spawn(move || loop {
-        match run(Arc::clone(&shared)) {
-            Ok(()) => break,
-            Err(e) => {
-                shared.set_last_error(format!("RGB: {e}"));
+pub fn spawn_status_task(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while !shared.rgb_shutdown.load(Ordering::SeqCst) {
+            match run(Arc::clone(&shared)) {
+                Ok(()) => break,
+                Err(e) => {
+                    shared.set_last_error(format!("RGB: {e}"));
 
-                tracing::warn!("RGB error: {}. Retrying in 5 seconds.", e);
+                    tracing::warn!("RGB error: {}. Retrying in 5 seconds.", e);
 
-                thread::sleep(Duration::from_secs(5));
+                    for _ in 0..50 {
+                        if shared.rgb_shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
             }
         }
-    });
+    })
 }
 
 fn run(shared: Arc<SharedState>) -> Result<(), String> {
@@ -104,6 +112,18 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     let mut pulse_until: Option<std::time::Instant> = None;
 
     loop {
+        if shared.rgb_shutdown.load(Ordering::SeqCst) {
+            render_self_test_main(&mut controller, 0);
+            render_self_test_bar(&mut controller, 0);
+
+            controller
+                .render()
+                .map_err(|e| format!("Failed to clear RGB LEDs: {e:?}"))?;
+
+            tracing::info!("RGB controller shutting down");
+            return Ok(());
+        }
+
         let now = std::time::Instant::now();
         let connected = shared.ethernet_connected.load(Ordering::Relaxed);
 

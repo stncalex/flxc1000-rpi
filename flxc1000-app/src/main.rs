@@ -77,6 +77,7 @@ struct SharedState {
     led_pulse_requests: AtomicU64,
     diagnostic_activity: AtomicBool,
     ethernet_connected: AtomicBool,
+    rgb_shutdown: AtomicBool,
 
     flux_capacitor_power: i32,
     last_error: Mutex<Option<String>>,
@@ -407,6 +408,21 @@ fn app_server_config() -> ServerConfig {
 // Reset helper
 // ---------------------------------------------------------------------------
 
+async fn shutdown_rgb(shared: &SharedState, rgb_thread: &JoinHandle<()>) {
+    shared.rgb_shutdown.store(true, Ordering::SeqCst);
+
+    // Allow the RGB worker up to one second to clean up.
+    for _ in 0..100 {
+        if rgb_thread.is_finished() {
+            return;
+        }
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tracing::warn!("Timed out waiting for RGB shutdown");
+}
+
 fn do_hard_reset() -> ! {
     let c_path = CString::new("/init").expect("invalid path");
     let argv = [c_path.clone()];
@@ -493,6 +509,7 @@ async fn main() {
         routine_status: AtomicU8::new(ROUTINE_IDLE),
         diagnostic_activity: AtomicBool::new(false),
         ethernet_connected: AtomicBool::new(ethernet_connected(&eth_interface)),
+        rgb_shutdown: AtomicBool::new(false),
         vin: Mutex::new(*VIN),
         dtcs: Mutex::new(vec![
             Dtc {
@@ -537,12 +554,28 @@ async fn main() {
     oled::spawn_status_task(Arc::clone(&shared), oled_rx);
 
     // RGB sticks show Ethernet connection status
-    rgb::spawn_status_task(Arc::clone(&shared));
+    let rgb_thread = rgb::spawn_status_task(Arc::clone(&shared));
 
     let boot_time = std::time::Instant::now();
     tracing::info!("App ECU ready, waiting for diagnostic requests");
 
-    while let Some(req) = uds_rx.recv().await {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("Failed to register SIGTERM handler");
+
+    loop {
+        let req = tokio::select! {
+            _ = sigterm.recv() => {
+                tracing::info!("SIGTERM received, shutting down");
+                break;
+            }
+            request = uds_rx.recv() => {
+                match request {
+                    Some(req) => req,
+                    None => break,
+                }
+            }
+        };
+
         tracing::debug!(
             src = format_args!("0x{:04X}", req.source_address),
             tgt = format_args!("0x{:04X}", req.target_address),
@@ -610,9 +643,12 @@ async fn main() {
         let reset = shared.pending_reset.swap(RESET_NONE, Ordering::SeqCst);
         if reset == RESET_HARD {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            shutdown_rgb(&shared, &rgb_thread).await;
             do_hard_reset();
         }
     }
+
+    shutdown_rgb(&shared, &rgb_thread).await;
 }
 
 async fn configure_network() -> String {
@@ -728,6 +764,7 @@ mod tests {
                 flux_capacitor_power: 1210,
                 last_error: Mutex::new(None),
                 oled_tx: Mutex::new(None),
+                rgb_shutdown: AtomicBool::new(false),
             }),
             self_test_thread: None,
         }
