@@ -11,13 +11,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FLXC1000_VERSION");
 
     // Watch the Git metadata that affects the displayed version.
-    for path in ["HEAD", "index", "packed-refs"] {
+    for path in ["HEAD", "index", "packed-refs", "refs/tags"] {
         watch_git_path(path);
     }
 
@@ -26,8 +26,8 @@ fn main() {
         watch_git_path(&branch);
     }
 
-    // Source changes can affect the --dirty suffix.
-    println!("cargo:rerun-if-changed=src");
+    // Changes to any tracked repository file can affect the --dirty suffix
+    watch_tracked_files();
 
     let version = std::env::var("FLXC1000_VERSION")
         .ok()
@@ -38,8 +38,24 @@ fn main() {
 }
 
 fn watch_git_path(path: &str) {
-    if let Some(path) = git_output(&["rev-parse", "--git-path", path]) {
+    if let Some(path) = git_output(&["rev-parse", "--path-format=absolute", "--git-path", path]) {
         println!("cargo:rerun-if-changed={path}");
+    }
+}
+
+fn watch_tracked_files() {
+    let Some(root) = git_output(&["rev-parse", "--show-toplevel"]) else {
+        return;
+    };
+
+    let Some(files) = git_output(&["-C", &root, "ls-files", "-z"]) else {
+        return;
+    };
+
+    for file in files.split('\0').filter(|file| !file.is_empty()) {
+        let path = Path::new(&root).join(file);
+
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }
 
