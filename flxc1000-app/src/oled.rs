@@ -11,32 +11,50 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#[cfg(any(feature = "hw", test))]
 use super::SharedState;
+
+#[cfg(feature = "hw")]
 use embedded_graphics::{
     mono_font::{ascii::FONT_6X10, MonoTextStyleBuilder},
     pixelcolor::BinaryColor,
     prelude::*,
     text::{Baseline, Text},
 };
+
+#[cfg(feature = "hw")]
 use rppal::i2c::I2c;
+
+#[cfg(feature = "hw")]
 use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
+
+#[cfg(feature = "hw")]
+use std::{fmt::Debug, thread};
+
+#[cfg(any(feature = "hw", test))]
 use std::{
-    fmt::Debug,
     sync::{atomic::Ordering, Arc},
-    thread,
     time::Duration,
 };
+
+#[cfg(feature = "hw")]
 use tokio::sync::mpsc::Receiver;
 
+#[cfg(feature = "hw")]
 const OLED_ADDRESS: u8 = 0x3C;
 
+#[cfg(any(feature = "hw", test))]
 const INITIAL_RETRY_DELAY_SECS: u64 = 2;
+
+#[cfg(any(feature = "hw", test))]
 const MAX_RETRY_DELAY_SECS: u64 = 60;
 
+#[cfg(any(feature = "hw", test))]
 struct RetryBackoff {
     delay_secs: u64,
 }
 
+#[cfg(any(feature = "hw", test))]
 impl RetryBackoff {
     fn new() -> Self {
         Self {
@@ -67,6 +85,7 @@ pub enum OledEvent {
     EthernetChanged(bool),
 }
 
+#[cfg(any(feature = "hw", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OledState {
     power: i32,
@@ -74,6 +93,7 @@ struct OledState {
     ethernet_connected: bool,
 }
 
+#[cfg(any(feature = "hw", test))]
 impl OledState {
     fn apply_event(&mut self, event: OledEvent) -> bool {
         let previous = self.clone();
@@ -91,6 +111,7 @@ impl OledState {
     }
 }
 
+#[cfg(feature = "hw")]
 pub fn spawn_status_task(shared: Arc<SharedState>, mut receiver: Receiver<OledEvent>) {
     thread::spawn(move || {
         log_i2c_diagnostics();
@@ -125,6 +146,7 @@ pub fn spawn_status_task(shared: Arc<SharedState>, mut receiver: Receiver<OledEv
     });
 }
 
+#[cfg(feature = "hw")]
 fn log_i2c_diagnostics() {
     match std::fs::read("/proc/device-tree/soc/i2c@7e804000/status") {
         Ok(bytes) => {
@@ -141,6 +163,7 @@ fn log_i2c_diagnostics() {
     }
 }
 
+#[cfg(feature = "hw")]
 fn run(
     shared: Arc<SharedState>,
     receiver: &mut Receiver<OledEvent>,
@@ -223,6 +246,7 @@ fn run(
     Ok(())
 }
 
+#[cfg(feature = "hw")]
 fn draw_status<D>(display: &mut D, state: &OledState) -> Result<(), String>
 where
     D: DrawTarget<Color = BinaryColor>,
@@ -263,6 +287,7 @@ where
     Ok(())
 }
 
+#[cfg(any(feature = "hw", test))]
 fn format_version(version: &str) -> String {
     const WIDTH: usize = 21;
     const DIRTY: &str = "-dirty";
@@ -297,10 +322,12 @@ fn format_version(version: &str) -> String {
     format!("{}{dirty}", short(clean, available))
 }
 
+#[cfg(any(feature = "hw", test))]
 fn short(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
+#[cfg(feature = "hw")]
 fn fmt_err<E: Debug>(context: &'static str) -> impl FnOnce(E) -> String {
     move |e| format!("{context}: {e:?}")
 }

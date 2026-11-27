@@ -13,6 +13,15 @@ name = "flxc1000-app"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["hw"]
+hw = [
+    "dep:rppal",
+    "dep:ssd1306",
+    "dep:embedded-graphics",
+    "dep:rs_ws281x",
+]
+
 [dependencies]
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -21,8 +30,8 @@ nix = { workspace = true }
 heapless = { workspace = true }
 ace-server = { workspace = true }
 ace-sim = { workspace = true }
-rppal = { workspace = true }
+rppal = { workspace = true, optional = true }
 flxc1000-doip = { workspace = true }
-ssd1306 = { workspace = true }
-embedded-graphics = { workspace = true }
-rs_ws281x = { workspace = true }
+ssd1306 = { workspace = true, optional = true }
+embedded-graphics = { workspace = true, optional = true }
+rs_ws281x = { workspace = true, optional = true }

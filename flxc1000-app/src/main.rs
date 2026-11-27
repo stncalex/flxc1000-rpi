@@ -30,6 +30,8 @@ use ace_sim::io::NodeAddress;
 
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
 mod oled;
+
+#[cfg(feature = "hw")]
 mod rgb;
 
 const ECU_ADDRESS: u16 = 0x1000;
@@ -408,6 +410,7 @@ fn app_server_config() -> ServerConfig {
 // Reset helper
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "hw")]
 async fn shutdown_rgb(shared: &SharedState, rgb_thread: &JoinHandle<()>) {
     shared.rgb_shutdown.store(true, Ordering::SeqCst);
 
@@ -541,19 +544,22 @@ async fn main() {
         NodeAddress(ECU_ADDRESS as u32),
     );
 
-    // Create a bounded channel for OLED state changes.
-    let (oled_tx, oled_rx) = mpsc::channel::<oled::OledEvent>(16);
+    #[cfg(feature = "hw")]
+    {
+        let (oled_tx, oled_rx) = mpsc::channel::<oled::OledEvent>(16);
 
-    // Make the sender available to application handlers.
-    *shared.oled_tx.lock().unwrap() = Some(oled_tx);
+        // Make the sender available to application handlers.
+        *shared.oled_tx.lock().unwrap() = Some(oled_tx);
+
+        // Start the OLED thread with its event receiver.
+        oled::spawn_status_task(Arc::clone(&shared), oled_rx);
+    }
 
     // Monitor Ethernet connectivity independently of the hardware threads.
     tokio::spawn(monitor_ethernet(Arc::clone(&shared), eth_interface));
 
-    // Start the OLED thread with its event receiver.
-    oled::spawn_status_task(Arc::clone(&shared), oled_rx);
-
     // RGB sticks show Ethernet connection status
+    #[cfg(feature = "hw")]
     let rgb_thread = rgb::spawn_status_task(Arc::clone(&shared));
 
     let boot_time = std::time::Instant::now();
@@ -643,11 +649,14 @@ async fn main() {
         let reset = shared.pending_reset.swap(RESET_NONE, Ordering::SeqCst);
         if reset == RESET_HARD {
             tokio::time::sleep(Duration::from_millis(50)).await;
+
+            #[cfg(feature = "hw")]
             shutdown_rgb(&shared, &rgb_thread).await;
+
             do_hard_reset();
         }
     }
-
+    #[cfg(feature = "hw")]
     shutdown_rgb(&shared, &rgb_thread).await;
 }
 
