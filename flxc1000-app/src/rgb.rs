@@ -101,6 +101,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     render_boot_blink(&mut controller)?;
 
     let mut animation_position: usize = 0;
+    let mut displayed_position: usize = 0;
     let mut next_animation_update = std::time::Instant::now();
     let mut last_mask: Option<u32> = None;
     let mut last_connected: Option<bool> = None;
@@ -110,6 +111,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     // Track requests to flash LED 1
     let mut last_pulse_request = shared.led_pulse_requests.load(Ordering::Relaxed);
     let mut pulse_until: Option<std::time::Instant> = None;
+    let mut last_pulse_active = false;
 
     loop {
         if shared.rgb_shutdown.load(Ordering::SeqCst) {
@@ -164,9 +166,14 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
 
         let animation_due = now >= next_animation_update;
 
+        let pulse_active = pulse_until.is_some();
+        let pulse_changed = last_pulse_active != pulse_active;
+
+        let advance_animation = state_changed || (!self_test_active && animation_due);
+
         let mut frame_updated = false;
 
-        if state_changed || mask_changed || (!self_test_active && animation_due) {
+        if advance_animation || mask_changed || pulse_changed {
             if self_test_active {
                 // SelfTest takes priority over normal animations.
                 render_self_test_main(&mut controller, mask);
@@ -176,41 +183,55 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
                     *led = rgb(255, 0, 0);
                 }
 
-                next_animation_update = now + Duration::from_millis(ANIMATION_DELAY_MS);
-            } else if diagnostic_active {
-                render_flux_communication(&mut controller, animation_position)?;
-
-                animation_position += 1;
-
-                if animation_position >= BRANCH_LENGTH {
-                    animation_position = 0;
-                    shared.diagnostic_activity.store(false, Ordering::Relaxed);
+                if advance_animation {
+                    next_animation_update = now + Duration::from_millis(ANIMATION_DELAY_MS);
+                }
+            } else {
+                // Advance only when the timer expires or the state changes.
+                if advance_animation {
+                    displayed_position = animation_position;
                 }
 
-                next_animation_update = now + Duration::from_millis(COMMUNICATION_DELAY_MS);
-            } else {
-                render_flux_idle(&mut controller, animation_position)?;
+                if diagnostic_active {
+                    render_flux_communication(&mut controller, displayed_position)?;
 
-                let delay = if animation_position == BRANCH_LENGTH - 1 {
-                    ANIMATION_DELAY_MS + 200
+                    if advance_animation {
+                        animation_position += 1;
+
+                        if animation_position >= BRANCH_LENGTH {
+                            animation_position = 0;
+                            shared.diagnostic_activity.store(false, Ordering::Relaxed);
+                        }
+
+                        next_animation_update = now + Duration::from_millis(COMMUNICATION_DELAY_MS);
+                    }
                 } else {
-                    ANIMATION_DELAY_MS
-                };
+                    render_flux_idle(&mut controller, displayed_position)?;
 
-                animation_position = (animation_position + 1) % BRANCH_LENGTH;
+                    if advance_animation {
+                        let delay = if animation_position == BRANCH_LENGTH - 1 {
+                            ANIMATION_DELAY_MS + 200
+                        } else {
+                            ANIMATION_DELAY_MS
+                        };
 
-                next_animation_update = now + Duration::from_millis(delay);
+                        animation_position = (animation_position + 1) % BRANCH_LENGTH;
+
+                        next_animation_update = now + Duration::from_millis(delay);
+                    }
+                }
             }
 
             // Show the diagnostic LED pulse on the physical RGB channel.
-            // SelfTest and Ethernet-disconnected status retain priority.
-            if connected && !self_test_active && pulse_until.is_some() {
+            if connected && !self_test_active && pulse_active {
                 controller.leds_mut(0)[0] = rgb(0, 255, 0);
             }
 
             last_connected = Some(connected);
             last_diagnostic_active = Some(diagnostic_active);
             last_self_test_active = Some(self_test_active);
+            last_pulse_active = pulse_active;
+
             frame_updated = true;
         }
 
