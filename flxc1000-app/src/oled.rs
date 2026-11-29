@@ -11,7 +11,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#[cfg(any(feature = "hw", test))]
+#[cfg(feature = "hw")]
 use super::SharedState;
 
 #[cfg(feature = "hw")]
@@ -31,11 +31,11 @@ use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
 #[cfg(feature = "hw")]
 use std::{fmt::Debug, thread};
 
+#[cfg(feature = "hw")]
+use std::sync::{atomic::Ordering, Arc};
+
 #[cfg(any(feature = "hw", test))]
-use std::{
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::time::Duration;
 
 #[cfg(feature = "hw")]
 use tokio::sync::mpsc::Receiver;
@@ -112,16 +112,23 @@ impl OledState {
 }
 
 #[cfg(feature = "hw")]
-pub fn spawn_status_task(shared: Arc<SharedState>, mut receiver: Receiver<OledEvent>) {
+pub fn spawn_status_task(
+    shared: Arc<SharedState>,
+    mut receiver: Receiver<OledEvent>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         log_i2c_diagnostics();
 
         let mut backoff = RetryBackoff::new();
 
-        loop {
+        while !receiver.is_closed() {
             match run(Arc::clone(&shared), &mut receiver, &mut backoff) {
                 Ok(()) => break,
                 Err(e) => {
+                    if receiver.is_closed() {
+                        break;
+                    }
+
                     let first_failure = backoff.is_initial();
                     let delay = backoff.next_delay();
 
@@ -139,11 +146,18 @@ pub fn spawn_status_task(shared: Arc<SharedState>, mut receiver: Receiver<OledEv
                         );
                     }
 
-                    thread::sleep(delay);
+                    // Allow shutdown to interrupt the retry backoff.
+                    for _ in 0..delay.as_millis() / 100 {
+                        if receiver.is_closed() {
+                            return;
+                        }
+
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(feature = "hw")]
@@ -173,6 +187,9 @@ fn run(
     let mut last_error = String::new();
 
     for attempt in 1..=50 {
+        if receiver.is_closed() {
+            return Ok(());
+        }
         match I2c::new() {
             Ok(bus) => {
                 tracing::info!("I2C available after attempt {}", attempt);
@@ -242,7 +259,16 @@ fn run(
             display.flush().map_err(fmt_err("flush oled"))?;
         }
     }
-    // Exit if the event channel is explicitly closed.
+
+    // Clear the OLED before shutting down.
+    display
+        .clear(BinaryColor::Off)
+        .map_err(fmt_err("clear oled"))?;
+
+    display.flush().map_err(fmt_err("flush oled"))?;
+
+    tracing::info!("OLED thread shutting down");
+
     Ok(())
 }
 

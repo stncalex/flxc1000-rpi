@@ -411,19 +411,35 @@ fn app_server_config() -> ServerConfig {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "hw")]
-async fn shutdown_rgb(shared: &SharedState, rgb_thread: &JoinHandle<()>) {
+async fn shutdown_hardware(
+    shared: &SharedState,
+    rgb_thread: &JoinHandle<()>,
+    oled_thread: &JoinHandle<()>,
+) {
+    // Request RGB shutdown.
     shared.rgb_shutdown.store(true, Ordering::SeqCst);
 
-    // Allow the RGB worker up to one second to clean up.
+    // Drop the OLED sender to close the event channel.
+    if let Ok(mut sender) = shared.oled_tx.lock() {
+        sender.take();
+    }
+
+    // Allow both workers up to approximately one second to clean up.
     for _ in 0..100 {
-        if rgb_thread.is_finished() {
+        if rgb_thread.is_finished() && oled_thread.is_finished() {
             return;
         }
 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    tracing::warn!("Timed out waiting for RGB shutdown");
+    if !rgb_thread.is_finished() {
+        tracing::warn!("Timed out waiting for RGB shutdown");
+    }
+
+    if !oled_thread.is_finished() {
+        tracing::warn!("Timed out waiting for OLED shutdown");
+    }
 }
 
 fn do_hard_reset() -> ! {
@@ -545,15 +561,15 @@ async fn main() {
     );
 
     #[cfg(feature = "hw")]
-    {
+    let oled_thread = {
         let (oled_tx, oled_rx) = mpsc::channel::<oled::OledEvent>(16);
 
         // Make the sender available to application handlers.
         *shared.oled_tx.lock().unwrap() = Some(oled_tx);
 
         // Start the OLED thread with its event receiver.
-        oled::spawn_status_task(Arc::clone(&shared), oled_rx);
-    }
+        oled::spawn_status_task(Arc::clone(&shared), oled_rx)
+    };
 
     // Monitor Ethernet connectivity independently of the hardware threads.
     tokio::spawn(monitor_ethernet(Arc::clone(&shared), eth_interface));
@@ -651,13 +667,13 @@ async fn main() {
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             #[cfg(feature = "hw")]
-            shutdown_rgb(&shared, &rgb_thread).await;
+            shutdown_hardware(&shared, &rgb_thread, &oled_thread).await;
 
             do_hard_reset();
         }
     }
     #[cfg(feature = "hw")]
-    shutdown_rgb(&shared, &rgb_thread).await;
+    shutdown_hardware(&shared, &rgb_thread, &oled_thread).await;
 }
 
 async fn configure_network() -> String {
