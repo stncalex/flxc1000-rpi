@@ -52,6 +52,7 @@ const ROUTINE_COMPLETED: u8 = 0x02;
 const ROUTINE_ABORTED: u8 = 0x03;
 
 const ETHERNET_POLL_INTERVAL_MS: u64 = 250;
+const MAIN_LED_COUNT: usize = 24;
 
 // Hardcoded test DTCs
 const DTC_CODE1: [u8; 3] = [0x01, 0xE2, 0x40]; // 0x01E240
@@ -78,6 +79,8 @@ struct SharedState {
     rgb_led_mask: AtomicU32,
     led_pulse_requests: AtomicU64,
     ethernet_connected: AtomicBool,
+
+    #[cfg(feature = "hw")]
     rgb_shutdown: AtomicBool,
 
     flux_capacitor_power: i32,
@@ -114,8 +117,9 @@ impl SharedState {
         }
     }
 
+    // Set or clear an individual bit in the RGB LED mask.
     fn set_led(&self, index: usize, high: bool) {
-        if index >= 24 {
+        if index >= MAIN_LED_COUNT {
             return;
         }
 
@@ -128,6 +132,7 @@ impl SharedState {
         }
     }
 
+    // Clear all bits in the RGB LED mask.
     fn all_leds_off(&self) {
         self.rgb_led_mask.store(0, Ordering::SeqCst);
     }
@@ -136,7 +141,7 @@ impl SharedState {
         self.all_leds_off();
 
         // Light 24 LEDs progressively at 50ms intervals to keep the SelfTest duration close to the original 1.5 sec.
-        for i in 0..24 {
+        for i in 0..MAIN_LED_COUNT {
             if self.routine_status.load(Ordering::SeqCst) == ROUTINE_ABORTED {
                 tracing::info!("SelfTest aborted during cascade");
                 self.all_leds_off();
@@ -524,7 +529,10 @@ async fn main() {
         session_type: AtomicU8::new(0x01),
         routine_status: AtomicU8::new(ROUTINE_IDLE),
         ethernet_connected: AtomicBool::new(ethernet_connected(&eth_interface)),
+
+        #[cfg(feature = "hw")]
         rgb_shutdown: AtomicBool::new(false),
+
         vin: Mutex::new(*VIN),
         dtcs: Mutex::new(vec![
             Dtc {
@@ -573,7 +581,7 @@ async fn main() {
     // Monitor Ethernet connectivity independently of the hardware threads.
     tokio::spawn(monitor_ethernet(Arc::clone(&shared), eth_interface));
 
-    // RGB sticks show Ethernet connection status
+    // Start the RGB status and animation worker.
     #[cfg(feature = "hw")]
     let rgb_thread = rgb::spawn_status_task(Arc::clone(&shared));
 
@@ -786,6 +794,8 @@ mod tests {
                 flux_capacitor_power: 1210,
                 last_error: Mutex::new(None),
                 oled_tx: Mutex::new(None),
+
+                #[cfg(feature = "hw")]
                 rgb_shutdown: AtomicBool::new(false),
             }),
             self_test_thread: None,

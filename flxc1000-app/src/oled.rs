@@ -251,7 +251,7 @@ mod hardware {
         draw_status(&mut display, &state)?;
         display.flush().map_err(fmt_err("flush oled"))?;
 
-        // Reset the retry delay after succesful display initialization.
+        // Reset the retry delay after successful display initialization.
         backoff.reset();
 
         tracing::info!("OLED initialized successfully");
@@ -322,7 +322,7 @@ mod hardware {
             "FLXC1000".to_owned(),
             format_version(version),
             format!("Power {}", power),
-            format!("Err {}", short(&err, 17)),
+            format!("Err {}", short(err, 17)),
             format!("Eth {}", eth),
         ];
 

@@ -12,25 +12,16 @@
  */
 
 use rs_ws281x::{ChannelBuilder, ControllerBuilder, StripType};
-// Imports 3 things from the library we use
-// ControllerBuilder   - creates the overall LED controller
-// ChannelBuilder      - configures one LED output channel, ex: GPIO18
-// StripType           - tells the library what kind of LED strip we use, ws2812
 
 use std::{
-    sync::{
-        atomic::Ordering, // safely read atomic shared variables
-        Arc,              // share the same data between different parts of the program
-    },
-    thread,         // run the RGB logic in the background
-    time::Duration, // represents time, like 50 ms
+    sync::{atomic::Ordering, Arc},
+    thread,
+    time::Duration,
 };
 
-use super::SharedState;
+use super::{SharedState, MAIN_LED_COUNT};
 
-const MAIN_LED_COUNT: i32 = 24;
 const SELF_TEST_LED_COUNT: i32 = 8;
-
 const BRANCH_COUNT: usize = 3;
 const BRANCH_LENGTH: usize = 8;
 const ANIMATION_DELAY_MS: u64 = 90;
@@ -78,7 +69,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             0,
             ChannelBuilder::new()
                 .pin(18)
-                .count(MAIN_LED_COUNT)
+                .count(MAIN_LED_COUNT as i32)
                 .strip_type(StripType::Ws2812)
                 .brightness(32)
                 .build(),
@@ -165,9 +156,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
         let pulse_active = pulse_until.is_some();
         let pulse_changed = last_pulse_active != pulse_active;
 
-        let advance_animation = state_changed || (!self_test_active && animation_due);
-
-        let mut frame_updated = false;
+        let advance_animation = state_changed || (connected && !self_test_active && animation_due);
 
         if advance_animation || mask_changed || pulse_changed {
             if self_test_active {
@@ -178,17 +167,13 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
                 for led in controller.leds_mut(0).iter_mut() {
                     *led = rgb(255, 0, 0);
                 }
-
-                if advance_animation {
-                    next_animation_update = now + Duration::from_millis(ANIMATION_DELAY_MS);
-                }
             } else {
                 // Advance only when the timer expires or the state changes.
                 if advance_animation {
                     displayed_position = animation_position;
                 }
 
-                render_flux_idle(&mut controller, displayed_position)?;
+                render_flux_idle(&mut controller, displayed_position);
 
                 if advance_animation {
                     let delay = if animation_position == BRANCH_LENGTH - 1 {
@@ -212,11 +197,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             last_self_test_active = Some(self_test_active);
             last_pulse_active = pulse_active;
 
-            frame_updated = true;
-        }
-
-        // Send both channels to the physical LEDs.
-        if mask_changed || frame_updated {
+            // Send both channels to the physical LEDs.
             controller
                 .render()
                 .map_err(|e| format!("Failed to render RGB LEDs: {e:?}"))?;
@@ -226,7 +207,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     }
 }
 
-fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> Result<(), String> {
+fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) {
     let leds = controller.leds_mut(0);
 
     // Soft background glow
@@ -275,11 +256,9 @@ fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> 
         leds[15] = rgb(180, 255, 255);
         leds[16] = rgb(180, 255, 255);
     }
-
-    Ok(())
 }
 
-// For future implementation that will happen soon.
+// Render the reserved secondary RGB channel.
 fn render_self_test_bar(controller: &mut rs_ws281x::Controller, mask: u32) {
     let leds = controller.leds_mut(1);
 
@@ -322,7 +301,7 @@ fn render_self_test_main(controller: &mut rs_ws281x::Controller, mask: u32) {
         let enabled = (mask & (1u32 << i)) != 0;
 
         *led = if enabled {
-            rgb(0, LEVELS[i % 8], 0)
+            rgb(0, LEVELS[i % LEVELS.len()], 0)
         } else {
             rgb(0, 0, 0)
         };
