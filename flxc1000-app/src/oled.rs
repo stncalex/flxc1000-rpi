@@ -11,74 +11,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#[cfg(feature = "hw")]
-use super::SharedState;
-
-#[cfg(feature = "hw")]
-use embedded_graphics::{
-    mono_font::{ascii::FONT_6X10, MonoTextStyleBuilder},
-    pixelcolor::BinaryColor,
-    prelude::*,
-    text::{Baseline, Text},
-};
-
-#[cfg(feature = "hw")]
-use rppal::i2c::I2c;
-
-#[cfg(feature = "hw")]
-use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
-
-#[cfg(feature = "hw")]
-use std::{fmt::Debug, thread};
-
-#[cfg(feature = "hw")]
-use std::sync::{atomic::Ordering, Arc};
-
-#[cfg(any(feature = "hw", test))]
-use std::time::Duration;
-
-#[cfg(feature = "hw")]
-use tokio::sync::mpsc::Receiver;
-
-#[cfg(feature = "hw")]
-const OLED_ADDRESS: u8 = 0x3C;
-
-#[cfg(any(feature = "hw", test))]
-const INITIAL_RETRY_DELAY_SECS: u64 = 2;
-
-#[cfg(any(feature = "hw", test))]
-const MAX_RETRY_DELAY_SECS: u64 = 60;
-
-#[cfg(any(feature = "hw", test))]
-struct RetryBackoff {
-    delay_secs: u64,
-}
-
-#[cfg(any(feature = "hw", test))]
-impl RetryBackoff {
-    fn new() -> Self {
-        Self {
-            delay_secs: INITIAL_RETRY_DELAY_SECS,
-        }
-    }
-
-    fn next_delay(&mut self) -> Duration {
-        let delay = Duration::from_secs(self.delay_secs);
-
-        self.delay_secs = (self.delay_secs * 2).min(MAX_RETRY_DELAY_SECS);
-
-        delay
-    }
-
-    fn is_initial(&self) -> bool {
-        self.delay_secs == INITIAL_RETRY_DELAY_SECS
-    }
-
-    fn reset(&mut self) {
-        self.delay_secs = INITIAL_RETRY_DELAY_SECS;
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OledEvent {
     LastErrorChanged(String),
@@ -86,281 +18,336 @@ pub enum OledEvent {
 }
 
 #[cfg(any(feature = "hw", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OledState {
-    power: i32,
-    last_error: Option<String>,
-    ethernet_connected: bool,
-}
+mod logic {
+    use super::OledEvent;
+    use std::time::Duration;
 
-#[cfg(any(feature = "hw", test))]
-impl OledState {
-    fn apply_event(&mut self, event: OledEvent) -> bool {
-        let previous = self.clone();
+    const INITIAL_RETRY_DELAY_SECS: u64 = 2;
 
-        match event {
-            OledEvent::LastErrorChanged(message) => {
-                self.last_error = Some(message);
-            }
-            OledEvent::EthernetChanged(connected) => {
-                self.ethernet_connected = connected;
+    const MAX_RETRY_DELAY_SECS: u64 = 60;
+
+    pub(super) struct RetryBackoff {
+        delay_secs: u64,
+    }
+
+    impl RetryBackoff {
+        pub(super) fn new() -> Self {
+            Self {
+                delay_secs: INITIAL_RETRY_DELAY_SECS,
             }
         }
 
-        *self != previous
+        pub(super) fn next_delay(&mut self) -> Duration {
+            let delay = Duration::from_secs(self.delay_secs);
+
+            self.delay_secs = (self.delay_secs * 2).min(MAX_RETRY_DELAY_SECS);
+
+            delay
+        }
+
+        pub(super) fn is_initial(&self) -> bool {
+            self.delay_secs == INITIAL_RETRY_DELAY_SECS
+        }
+
+        pub(super) fn reset(&mut self) {
+            self.delay_secs = INITIAL_RETRY_DELAY_SECS;
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct OledState {
+        pub(super) power: i32,
+        pub(super) last_error: Option<String>,
+        pub(super) ethernet_connected: bool,
+    }
+
+    impl OledState {
+        pub(super) fn apply_event(&mut self, event: OledEvent) -> bool {
+            let previous = self.clone();
+
+            match event {
+                OledEvent::LastErrorChanged(message) => {
+                    self.last_error = Some(message);
+                }
+                OledEvent::EthernetChanged(connected) => {
+                    self.ethernet_connected = connected;
+                }
+            }
+
+            *self != previous
+        }
+    }
+
+    pub(super) fn format_version(version: &str) -> String {
+        const WIDTH: usize = 21;
+        const DIRTY: &str = "-dirty";
+
+        if version.chars().count() <= WIDTH {
+            return version.to_owned();
+        }
+
+        let (clean, dirty) = match version.strip_suffix(DIRTY) {
+            Some(clean) => (clean, DIRTY),
+            None => (version, ""),
+        };
+        let available = WIDTH - dirty.len();
+
+        // Git describe appends a commit count and a g-prefixed hash to the tag.
+        if let Some((tag_and_count, commit)) = clean.rsplit_once('-') {
+            if let Some((_, count)) = tag_and_count.rsplit_once('-') {
+                let is_count = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
+                let is_commit = commit.strip_prefix('g').is_some_and(|hash| {
+                    !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+
+                if is_count && is_commit {
+                    if count.len() + 1 + commit.len() <= available {
+                        return format!("{count}-{commit}{dirty}");
+                    }
+                    return format!("{}{dirty}", short(commit, available));
+                }
+            }
+        }
+
+        format!("{}{dirty}", short(clean, available))
+    }
+
+    pub(super) fn short(value: &str, max: usize) -> String {
+        value.chars().take(max).collect()
     }
 }
 
 #[cfg(feature = "hw")]
-pub fn spawn_status_task(
-    shared: Arc<SharedState>,
-    mut receiver: Receiver<OledEvent>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        log_i2c_diagnostics();
+mod hardware {
+    use super::logic::{format_version, short, OledState, RetryBackoff};
+    use super::OledEvent;
+    use crate::SharedState;
+    use embedded_graphics::{
+        mono_font::{ascii::FONT_6X10, MonoTextStyleBuilder},
+        pixelcolor::BinaryColor,
+        prelude::*,
+        text::{Baseline, Text},
+    };
+    use rppal::i2c::I2c;
+    use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
+    use std::sync::{atomic::Ordering, Arc};
+    use std::{fmt::Debug, thread, time::Duration};
+    use tokio::sync::mpsc::Receiver;
 
-        let mut backoff = RetryBackoff::new();
+    const OLED_ADDRESS: u8 = 0x3C;
 
-        while !receiver.is_closed() {
-            match run(Arc::clone(&shared), &mut receiver, &mut backoff) {
-                Ok(()) => break,
-                Err(e) => {
-                    if receiver.is_closed() {
-                        break;
-                    }
+    pub fn spawn_status_task(
+        shared: Arc<SharedState>,
+        mut receiver: Receiver<OledEvent>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            log_i2c_diagnostics();
 
-                    let first_failure = backoff.is_initial();
-                    let delay = backoff.next_delay();
+            let mut backoff = RetryBackoff::new();
 
-                    if first_failure {
-                        tracing::warn!(
-                            "OLED error: {}. Retrying in {} seconds.",
-                            e,
-                            delay.as_secs()
-                        );
-                    } else {
-                        tracing::debug!(
-                            "OLED retry failed: {}. Retrying in {} seconds.",
-                            e,
-                            delay.as_secs()
-                        );
-                    }
-
-                    // Allow shutdown to interrupt the retry backoff.
-                    for _ in 0..delay.as_millis() / 100 {
+            while !receiver.is_closed() {
+                match run(Arc::clone(&shared), &mut receiver, &mut backoff) {
+                    Ok(()) => break,
+                    Err(e) => {
                         if receiver.is_closed() {
-                            return;
+                            break;
                         }
 
-                        thread::sleep(Duration::from_millis(100));
+                        let first_failure = backoff.is_initial();
+                        let delay = backoff.next_delay();
+
+                        if first_failure {
+                            tracing::warn!(
+                                "OLED error: {}. Retrying in {} seconds.",
+                                e,
+                                delay.as_secs()
+                            );
+                        } else {
+                            tracing::debug!(
+                                "OLED retry failed: {}. Retrying in {} seconds.",
+                                e,
+                                delay.as_secs()
+                            );
+                        }
+
+                        // Allow shutdown to interrupt the retry backoff.
+                        for _ in 0..delay.as_millis() / 100 {
+                            if receiver.is_closed() {
+                                return;
+                            }
+
+                            thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
             }
-        }
-    })
-}
-
-#[cfg(feature = "hw")]
-fn log_i2c_diagnostics() {
-    match std::fs::read("/proc/device-tree/soc/i2c@7e804000/status") {
-        Ok(bytes) => {
-            let status = String::from_utf8_lossy(&bytes);
-            tracing::debug!("I2C status:{}", status.trim_end_matches('\0'));
-        }
-        Err(e) => {
-            tracing::debug!("Could not read I2C status: {}", e);
-        }
+        })
     }
 
-    for path in ["/dev/i2c-0", "/dev/i2c-1", "/dev/i2c-3"] {
-        tracing::debug!("{} exists: {}", path, std::path::Path::new(path).exists());
-    }
-}
-
-#[cfg(feature = "hw")]
-fn run(
-    shared: Arc<SharedState>,
-    receiver: &mut Receiver<OledEvent>,
-    backoff: &mut RetryBackoff,
-) -> Result<(), String> {
-    let mut i2c = None;
-    let mut last_error = String::new();
-
-    for attempt in 1..=50 {
-        if receiver.is_closed() {
-            return Ok(());
-        }
-        match I2c::new() {
-            Ok(bus) => {
-                tracing::info!("I2C available after attempt {}", attempt);
-                i2c = Some(bus);
-                break;
+    fn log_i2c_diagnostics() {
+        match std::fs::read("/proc/device-tree/soc/i2c@7e804000/status") {
+            Ok(bytes) => {
+                let status = String::from_utf8_lossy(&bytes);
+                tracing::debug!("I2C status:{}", status.trim_end_matches('\0'));
             }
             Err(e) => {
-                last_error = e.to_string();
-
-                if attempt == 1 || attempt % 10 == 0 {
-                    tracing::debug!("Waiting for I2C, attempt {}/50: {}", attempt, e);
-                }
-
-                thread::sleep(Duration::from_millis(200));
+                tracing::debug!("Could not read I2C status: {}", e);
             }
+        }
+
+        for path in ["/dev/i2c-0", "/dev/i2c-1", "/dev/i2c-3"] {
+            tracing::debug!("{} exists: {}", path, std::path::Path::new(path).exists());
         }
     }
 
-    let i2c = i2c.ok_or_else(|| format!("Failed to open I2C after 10 seconds: {}", last_error))?;
+    fn run(
+        shared: Arc<SharedState>,
+        receiver: &mut Receiver<OledEvent>,
+        backoff: &mut RetryBackoff,
+    ) -> Result<(), String> {
+        let mut i2c = None;
+        let mut last_error = String::new();
 
-    let interface = I2CDisplayInterface::new_custom_address(i2c, OLED_ADDRESS);
+        for attempt in 1..=50 {
+            if receiver.is_closed() {
+                return Ok(());
+            }
+            match I2c::new() {
+                Ok(bus) => {
+                    tracing::info!("I2C available after attempt {}", attempt);
+                    i2c = Some(bus);
+                    break;
+                }
+                Err(e) => {
+                    last_error = e.to_string();
 
-    let mut display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
-        .into_buffered_graphics_mode();
+                    if attempt == 1 || attempt % 10 == 0 {
+                        tracing::debug!("Waiting for I2C, attempt {}/50: {}", attempt, e);
+                    }
 
-    display.init().map_err(fmt_err("init oled"))?;
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
 
-    // Initialize the cached display state.
-    let mut state = OledState {
-        power: shared.flux_capacitor_power,
-        last_error: shared.last_error.lock().ok().and_then(|e| e.clone()),
-        ethernet_connected: shared.ethernet_connected.load(Ordering::Relaxed),
-    };
+        let i2c =
+            i2c.ok_or_else(|| format!("Failed to open I2C after 10 seconds: {}", last_error))?;
 
-    // Draw the initial OLED screen once.
-    draw_status(&mut display, &state)?;
-    display.flush().map_err(fmt_err("flush oled"))?;
+        let interface = I2CDisplayInterface::new_custom_address(i2c, OLED_ADDRESS);
 
-    // Reset the retry delay after succesful display initialization.
-    backoff.reset();
+        let mut display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
+            .into_buffered_graphics_mode();
 
-    tracing::info!("OLED initialized successfully");
+        display.init().map_err(fmt_err("init oled"))?;
 
-    // Wait for events instead of redrawing every 500 ms.
+        // Initialize the cached display state.
+        let mut state = OledState {
+            power: shared.flux_capacitor_power,
+            last_error: shared.last_error.lock().ok().and_then(|e| e.clone()),
+            ethernet_connected: shared.ethernet_connected.load(Ordering::Relaxed),
+        };
 
-    while let Some(event) = receiver.blocking_recv() {
-        // Remember what the OLED was displaying.
-        let previous = state.clone();
+        // Draw the initial OLED screen once.
+        draw_status(&mut display, &state)?;
+        display.flush().map_err(fmt_err("flush oled"))?;
 
-        // Process the first event and all other queued events.
-        state.apply_event(event);
+        // Reset the retry delay after succesful display initialization.
+        backoff.reset();
 
-        while let Ok(event) = receiver.try_recv() {
+        tracing::info!("OLED initialized successfully");
+
+        // Wait for events instead of redrawing every 500 ms.
+
+        while let Some(event) = receiver.blocking_recv() {
+            // Remember what the OLED was displaying.
+            let previous = state.clone();
+
+            // Process the first event and all other queued events.
             state.apply_event(event);
-        }
 
-        // Synchronize with the latest application state after processing queued events.
-        if let Ok(error) = shared.last_error.lock() {
-            state.last_error = error.clone();
-        }
+            while let Ok(event) = receiver.try_recv() {
+                state.apply_event(event);
+            }
 
-        state.ethernet_connected = shared.ethernet_connected.load(Ordering::Relaxed);
+            // Synchronize with the latest application state after processing queued events.
+            if let Ok(error) = shared.last_error.lock() {
+                state.last_error = error.clone();
+            }
 
-        // Render only if the final display state changed.
-        if state != previous {
-            draw_status(&mut display, &state)?;
-            display.flush().map_err(fmt_err("flush oled"))?;
-        }
-    }
+            state.ethernet_connected = shared.ethernet_connected.load(Ordering::Relaxed);
 
-    // Clear the OLED before shutting down.
-    display
-        .clear(BinaryColor::Off)
-        .map_err(fmt_err("clear oled"))?;
-
-    display.flush().map_err(fmt_err("flush oled"))?;
-
-    tracing::info!("OLED thread shutting down");
-
-    Ok(())
-}
-
-#[cfg(feature = "hw")]
-fn draw_status<D>(display: &mut D, state: &OledState) -> Result<(), String>
-where
-    D: DrawTarget<Color = BinaryColor>,
-    D::Error: Debug,
-{
-    display
-        .clear(BinaryColor::Off)
-        .map_err(fmt_err("clear oled"))?;
-
-    let style = MonoTextStyleBuilder::new()
-        .font(&FONT_6X10)
-        .text_color(BinaryColor::On)
-        .build();
-
-    let version = option_env!("FLXC1000_BUILD_VERSION").unwrap_or("unknown");
-    let power = state.power;
-    let err = state.last_error.as_deref().unwrap_or("none");
-    let eth = if state.ethernet_connected {
-        "connected"
-    } else {
-        "disconnected"
-    };
-
-    let lines = [
-        "FLXC1000".to_owned(),
-        format_version(version),
-        format!("Power {}", power),
-        format!("Err {}", short(&err, 17)),
-        format!("Eth {}", eth),
-    ];
-
-    for (i, line) in lines.iter().enumerate() {
-        Text::with_baseline(line, Point::new(0, i as i32 * 12), style, Baseline::Top)
-            .draw(display)
-            .map_err(fmt_err("draw oled"))?;
-    }
-
-    Ok(())
-}
-
-#[cfg(any(feature = "hw", test))]
-fn format_version(version: &str) -> String {
-    const WIDTH: usize = 21;
-    const DIRTY: &str = "-dirty";
-
-    if version.chars().count() <= WIDTH {
-        return version.to_owned();
-    }
-
-    let (clean, dirty) = match version.strip_suffix(DIRTY) {
-        Some(clean) => (clean, DIRTY),
-        None => (version, ""),
-    };
-    let available = WIDTH - dirty.len();
-
-    // Git describe appends a commit count and a g-prefixed hash to the tag.
-    if let Some((tag_and_count, commit)) = clean.rsplit_once('-') {
-        if let Some((_, count)) = tag_and_count.rsplit_once('-') {
-            let is_count = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
-            let is_commit = commit.strip_prefix('g').is_some_and(|hash| {
-                !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-
-            if is_count && is_commit {
-                if count.len() + 1 + commit.len() <= available {
-                    return format!("{count}-{commit}{dirty}");
-                }
-                return format!("{}{dirty}", short(commit, available));
+            // Render only if the final display state changed.
+            if state != previous {
+                draw_status(&mut display, &state)?;
+                display.flush().map_err(fmt_err("flush oled"))?;
             }
         }
+
+        // Clear the OLED before shutting down.
+        display
+            .clear(BinaryColor::Off)
+            .map_err(fmt_err("clear oled"))?;
+
+        display.flush().map_err(fmt_err("flush oled"))?;
+
+        tracing::info!("OLED thread shutting down");
+
+        Ok(())
     }
 
-    format!("{}{dirty}", short(clean, available))
-}
+    fn draw_status<D>(display: &mut D, state: &OledState) -> Result<(), String>
+    where
+        D: DrawTarget<Color = BinaryColor>,
+        D::Error: Debug,
+    {
+        display
+            .clear(BinaryColor::Off)
+            .map_err(fmt_err("clear oled"))?;
 
-#[cfg(any(feature = "hw", test))]
-fn short(value: &str, max: usize) -> String {
-    value.chars().take(max).collect()
+        let style = MonoTextStyleBuilder::new()
+            .font(&FONT_6X10)
+            .text_color(BinaryColor::On)
+            .build();
+
+        let version = option_env!("FLXC1000_BUILD_VERSION").unwrap_or("unknown");
+        let power = state.power;
+        let err = state.last_error.as_deref().unwrap_or("none");
+        let eth = if state.ethernet_connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+
+        let lines = [
+            "FLXC1000".to_owned(),
+            format_version(version),
+            format!("Power {}", power),
+            format!("Err {}", short(&err, 17)),
+            format!("Eth {}", eth),
+        ];
+
+        for (i, line) in lines.iter().enumerate() {
+            Text::with_baseline(line, Point::new(0, i as i32 * 12), style, Baseline::Top)
+                .draw(display)
+                .map_err(fmt_err("draw oled"))?;
+        }
+
+        Ok(())
+    }
+
+    fn fmt_err<E: Debug>(context: &'static str) -> impl FnOnce(E) -> String {
+        move |e| format!("{context}: {e:?}")
+    }
 }
 
 #[cfg(feature = "hw")]
-fn fmt_err<E: Debug>(context: &'static str) -> impl FnOnce(E) -> String {
-    move |e| format!("{context}: {e:?}")
-}
+pub use hardware::spawn_status_task;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::logic::{format_version, OledState, RetryBackoff};
+    use super::OledEvent;
+    use std::time::Duration;
 
     #[test]
     fn short_versions_fit_unchanged() {
