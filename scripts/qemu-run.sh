@@ -29,6 +29,9 @@
 # Cross-compile first:
 #   cargo zigbuild --target aarch64-unknown-linux-musl --release
 #
+# For hardware-free application testing:
+#   cargo zigbuild -p flxc1000-app --target aarch64-unknown-linux-musl --release --no-default-features
+#
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -58,7 +61,7 @@ boot/app mode:
   macOS:  Uses Docker (linux/arm64 container — native on Apple Silicon)
   - DoIP listens on ECU_IP:13400 (default: 127.0.0.2:13400)
   - Does NOT conflict with CDA on 127.0.0.1:13400
-  - GPIO operations are simulated (no /dev/gpiomem)
+- Build flxc1000-app with --no-default-features to exclude hardware drivers
   - Network commands (ip link) will fail harmlessly
 
 Environment:

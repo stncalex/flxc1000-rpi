@@ -54,6 +54,22 @@ DoIP listens on **UDP+TCP port 13400**, ECU logical address **0x1000**.
 | QEMU (optional) | ≥ 8.0 | `brew install qemu` |
 | Buildroot (optional) | 2024.02+ | `git clone https://gitlab.com/buildroot.org/buildroot.git` |
 
+### Hardware build requirements
+
+Hardware support is enabled by default through the `hw` Cargo feature.
+
+Building with hardware support requires:
+- A C compiler and standard C development headers.
+- Clang and libclang for bindgen.
+- Git and network access for the initial build of `rs_ws281x`, which may initialize its bundled C library submodule.
+- Target-compatible C headers and a suitable C cross-compiler when targeting aarch64 Linux with musl.
+
+On Debian/Ubuntu, the native build prerequisites can be installed with:
+
+`sudo apt install build-essential clang libclang-dev git`
+
+Cross-compilation requires the appropriate target toolchain in addition to these host tools.
+
 Add the musl target:
 
 ```bash
@@ -82,11 +98,33 @@ cargo build --target aarch64-unknown-linux-musl --release
 
 Outputs land in `target/aarch64-unknown-linux-musl/release/`.
 
-> **Note:** `flxc1000-app` depends on `rppal` (Linux-only GPIO). It will only
-> compile when targeting Linux. Host-only `cargo check` works for all crates
-> except `flxc1000-app`.
+### Hardware-free development
+
+For development and testing on a Linux host without Raspberry Pi hardware,
+disable the default `hw` feature:
+
+```bash
+cargo check -p flxc1000-app --no-default-features
+cargo build -p flxc1000-app --no-default-features
+cargo test -p flxc1000-app --no-default-features
+```
+
+This excludes the OLED and RGB hardware dependencies while preserving
+UDS communication and SelfTest logic.
+
+Normal Raspberry Pi builds retain hardware support by default.
 
 ### 2. Run without hardware
+
+For application testing without the Raspberry Pi hardware, cross-compile the application with hardware support disabled.
+
+```bash
+cargo zigbuild -p flxc1000-app \
+    --target aarch64-unknown-linux-musl \
+    --release \
+    --no-default-features
+```
+The resulting binary can be executed using `./scripts/qemu-run.sh app`. Before deploying the application to a physical Raspberry Pi, rebuild it with the default hardware features enabled.
 
 ```bash
 # Run a single binary directly — no kernel or Buildroot needed
@@ -109,7 +147,7 @@ On Apple Silicon, the Docker container runs natively (no emulation overhead).
 On macOS, the virtual ECU binds to `127.0.0.2:13400` by default so it doesn't
 conflict with a CDA already listening on `127.0.0.1:13400`. Override with
 `ECU_IP=127.0.0.3 ./scripts/qemu-run.sh boot` if needed.
-GPIO operations are gracefully simulated when `/dev/gpiomem` is absent.
+When built without the default hw feature, the application runs without OLED and RGB hardware drivers while retaining its diagnostic functionality.
 
 ### 3. Test with a DoIP client
 
@@ -241,11 +279,11 @@ flxc1000-rpi/
 | 0x19 | ReadDTCInformation (sub 0x02) | all | |
 | 0x22 | ReadDataByIdentifier | all | |
 | 0x2E | WriteDataByIdentifier | extended | |
-| 0x31 | RoutineControl (0x1001 SelfTest) | extended | LED cascade on 5 GPIOs |
+| 0x31 | RoutineControl (0x1001 SelfTest) | extended | 24-LED RGB cascade |
 | 0x3E | TesterPresent | all | |
 
 **DIDs:** 0xF100 (variant ID = `000101`), 0xF186 (active session), 0xF190
-(VIN, read/write), 0xF200 (FluxCapacitorPower — toggles LED1 during read).
+(VIN, read/write), 0xF200 (FluxCapacitorPower — requests a 150 ms green pulse on the first RGB LED when Ethernet is connected and SelfTest is inactive).
 
 ## Hardware — 5-LED Bar Wiring
 
@@ -306,19 +344,22 @@ GPIO header.
 
 ### Self-Test Behaviour
 
-When RoutineControl SelfTest (0x1001) is triggered:
+When RoutineControl SelfTest (0x1001) is triggered in the extended diagnostic session:
 
-1. All LEDs turn off.
-2. LEDs light up one-by-one (LED1 → LED5), each 200 ms apart, at their
-   designated brightness (40 % → 100 %).
-3. All 5 LEDs stay on together for 500 ms.
-4. All LEDs turn off.
+1. The RGB LED mask is cleared.
+2. All 24 RGB LEDs light up progressively in green at 50 ms intervals.
+3. All LEDs remain illuminated for 500 ms.
+4. The LED mask is cleared and the normal RGB status animation resumes.
 
-Total duration: ~1.5 s.
+Total nominal duration: ~1.7 s.
+
+The routine supports cancellation during both the LED cascade and the final hold. Cancellation is checked at 50 ms intervals. If cancelled, the LED mask is
+cleared and the routine reports an aborted status instead of a completed status.
 
 ## Development Tips
 
-- **Host check (no hardware):** `cargo check -p flxc1000-boot -p flxc1000-doip -p flxc1000-init` compiles on macOS/Linux without issues. `flxc1000-app` requires the Linux target due to `rppal`.
+- **Host check (no hardware):** On Linux, use
+`cargo check -p flxc1000-app --no-default-features` to compile the application without OLED and RGB hardware dependencies.
 - **Fast iteration:** Use `./scripts/qemu-run.sh boot` — it runs the static aarch64 binary in user-mode emulation with zero boot time.
 - **ace-server upgrade:** Update the `rev` in `Cargo.toml` workspace dependencies to pull a newer ace commit.
 - **Adding a new UDS service:** Implement the corresponding method on `ServerHandler` in the boot/app `main.rs`. If ace-server doesn't dispatch it (like 0x14/0x19), add a pre-filter in the main loop.
