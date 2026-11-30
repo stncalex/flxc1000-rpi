@@ -144,10 +144,10 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
 
         // Keep LED 1 illuminated while the pulse is active.
         if let Some(deadline) = pulse_until {
-            if now < deadline {
-                mask |= 1u32
-            } else {
+            if now >= deadline {
                 pulse_until = None;
+            } else if !self_test_active {
+                mask |= 1u32;
             }
         }
 
