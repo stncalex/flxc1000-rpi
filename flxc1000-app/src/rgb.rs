@@ -28,7 +28,6 @@ use std::{
 
 use super::SharedState;
 
-const COMMUNICATION_DELAY_MS: u64 = 45;
 const MAIN_LED_COUNT: i32 = 24;
 const SELF_TEST_LED_COUNT: i32 = 8;
 
@@ -105,7 +104,6 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     let mut next_animation_update = std::time::Instant::now();
     let mut last_mask: Option<u32> = None;
     let mut last_connected: Option<bool> = None;
-    let mut last_diagnostic_active: Option<bool> = None;
     let mut last_self_test_active: Option<bool> = None;
 
     // Track requests to flash LED 1
@@ -129,7 +127,6 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
         let now = std::time::Instant::now();
         let connected = shared.ethernet_connected.load(Ordering::Relaxed);
 
-        let diagnostic_active = shared.diagnostic_activity.load(Ordering::Relaxed);
         let mut mask = shared.rgb_led_mask.load(Ordering::SeqCst);
         let self_test_active =
             shared.routine_status.load(Ordering::SeqCst) == super::ROUTINE_RUNNING;
@@ -160,9 +157,8 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
         }
 
         // Update the main animation only when needed.
-        let state_changed = last_connected != Some(connected)
-            || last_diagnostic_active != Some(diagnostic_active)
-            || last_self_test_active != Some(self_test_active);
+        let state_changed =
+            last_connected != Some(connected) || last_self_test_active != Some(self_test_active);
 
         let animation_due = now >= next_animation_update;
 
@@ -192,33 +188,18 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
                     displayed_position = animation_position;
                 }
 
-                if diagnostic_active {
-                    render_flux_communication(&mut controller, displayed_position)?;
+                render_flux_idle(&mut controller, displayed_position)?;
 
-                    if advance_animation {
-                        animation_position += 1;
+                if advance_animation {
+                    let delay = if animation_position == BRANCH_LENGTH - 1 {
+                        ANIMATION_DELAY_MS + 200
+                    } else {
+                        ANIMATION_DELAY_MS
+                    };
 
-                        if animation_position >= BRANCH_LENGTH {
-                            animation_position = 0;
-                            shared.diagnostic_activity.store(false, Ordering::Relaxed);
-                        }
+                    animation_position = (animation_position + 1) % BRANCH_LENGTH;
 
-                        next_animation_update = now + Duration::from_millis(COMMUNICATION_DELAY_MS);
-                    }
-                } else {
-                    render_flux_idle(&mut controller, displayed_position)?;
-
-                    if advance_animation {
-                        let delay = if animation_position == BRANCH_LENGTH - 1 {
-                            ANIMATION_DELAY_MS + 200
-                        } else {
-                            ANIMATION_DELAY_MS
-                        };
-
-                        animation_position = (animation_position + 1) % BRANCH_LENGTH;
-
-                        next_animation_update = now + Duration::from_millis(delay);
-                    }
+                    next_animation_update = now + Duration::from_millis(delay);
                 }
             }
 
@@ -228,7 +209,6 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             }
 
             last_connected = Some(connected);
-            last_diagnostic_active = Some(diagnostic_active);
             last_self_test_active = Some(self_test_active);
             last_pulse_active = pulse_active;
 
@@ -294,63 +274,6 @@ fn render_flux_idle(controller: &mut rs_ws281x::Controller, position: usize) -> 
         leds[7] = rgb(180, 255, 255);
         leds[15] = rgb(180, 255, 255);
         leds[16] = rgb(180, 255, 255);
-    }
-
-    Ok(())
-}
-
-fn render_flux_communication(
-    controller: &mut rs_ws281x::Controller,
-    position: usize,
-) -> Result<(), String> {
-    let leds = controller.leds_mut(0);
-
-    // Dark blue background
-    for led in leds.iter_mut() {
-        *led = rgb(3, 10, 20);
-    }
-
-    for branch in 0..BRANCH_COUNT {
-        let base = branch * BRANCH_LENGTH;
-
-        // Stick 3 is mounted in the opposite direction
-        let current = if branch == 2 {
-            base + (BRANCH_LENGTH - 1 - position)
-        } else {
-            base + position
-        };
-
-        // Bright communication pulse
-        leds[current] = rgb(180, 255, 255);
-
-        // First trail LED
-        if position >= 1 {
-            let trail_1 = if branch == 2 {
-                base + (BRANCH_LENGTH - position)
-            } else {
-                base + position - 1
-            };
-
-            leds[trail_1] = rgb(80, 200, 255);
-        }
-
-        // Second trail LED
-        if position >= 2 {
-            let trail_2 = if branch == 2 {
-                base + (BRANCH_LENGTH + 1 - position)
-            } else {
-                base + position - 2
-            };
-
-            leds[trail_2] = rgb(30, 90, 160);
-        }
-    }
-
-    // Bright center flash
-    if position == BRANCH_LENGTH - 1 {
-        leds[7] = rgb(255, 255, 255);
-        leds[15] = rgb(255, 255, 255);
-        leds[16] = rgb(255, 255, 255);
     }
 
     Ok(())

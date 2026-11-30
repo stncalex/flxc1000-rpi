@@ -77,7 +77,6 @@ struct SharedState {
     // Bits 0-23 represent the 24 RGB LEDs connected in series on GPIO18.
     rgb_led_mask: AtomicU32,
     led_pulse_requests: AtomicU64,
-    diagnostic_activity: AtomicBool,
     ethernet_connected: AtomicBool,
     rgb_shutdown: AtomicBool,
 
@@ -113,10 +112,6 @@ impl SharedState {
                 }
             }
         }
-    }
-
-    fn signal_diagnostic_activity(&self) {
-        self.diagnostic_activity.store(true, Ordering::Relaxed);
     }
 
     fn set_led(&self, index: usize, high: bool) {
@@ -518,15 +513,16 @@ async fn main() {
         mac[5]
     );
 
+    // Initialize the DoIP server.
     let doip_config = DoipConfig::new(ECU_ADDRESS, VIN).with_eid(mac);
     let doip = DoipServer::new(doip_config);
     let mut uds_rx = doip.run().await.expect("Failed to start DoIP server");
 
+    // Initialize SharedState.
     let shared = Arc::new(SharedState {
         pending_reset: AtomicU8::new(RESET_NONE),
         session_type: AtomicU8::new(0x01),
         routine_status: AtomicU8::new(ROUTINE_IDLE),
-        diagnostic_activity: AtomicBool::new(false),
         ethernet_connected: AtomicBool::new(ethernet_connected(&eth_interface)),
         rgb_shutdown: AtomicBool::new(false),
         vin: Mutex::new(*VIN),
@@ -548,11 +544,13 @@ async fn main() {
         oled_tx: Mutex::new(None),
     });
 
+    // Initialize the application handler.
     let handler = AppHandler {
         shared: Arc::clone(&shared),
         self_test_thread: None,
     };
 
+    // Initialize the UDS server.
     let mut server = UdsServer::new(
         app_server_config(),
         handler,
@@ -560,6 +558,7 @@ async fn main() {
         NodeAddress(ECU_ADDRESS as u32),
     );
 
+    // Initialize the OLED worker
     #[cfg(feature = "hw")]
     let oled_thread = {
         let (oled_tx, oled_rx) = mpsc::channel::<oled::OledEvent>(16);
@@ -578,9 +577,11 @@ async fn main() {
     #[cfg(feature = "hw")]
     let rgb_thread = rgb::spawn_status_task(Arc::clone(&shared));
 
+    // Initialize the application clock.
     let boot_time = std::time::Instant::now();
     tracing::info!("App ECU ready, waiting for diagnostic requests");
 
+    // Register the SIGTERM handler.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("Failed to register SIGTERM handler");
 
@@ -598,6 +599,7 @@ async fn main() {
             }
         };
 
+        // Log the received request.
         tracing::debug!(
             src = format_args!("0x{:04X}", req.source_address),
             tgt = format_args!("0x{:04X}", req.target_address),
@@ -605,13 +607,7 @@ async fn main() {
             "UDS request"
         );
 
-        // Exclude periodic TesterPresent requests from the communication animation.
-        if let Some(&sid) = req.data.first() {
-            if sid != 0x3E {
-                shared.signal_diagnostic_activity();
-            }
-        }
-
+        // Update the diagnostic clock and session.
         let now = ace_now(&boot_time);
         shared
             .session_type
@@ -647,6 +643,7 @@ async fn main() {
             vec![0x7F, 0x00, 0x13]
         };
 
+        // Log the generated response.
         tracing::debug!(data = format_args!("{:02X?}", &response), "UDS response");
 
         // Report negative diagnostic responses on the OLED.
@@ -656,6 +653,7 @@ async fn main() {
             }
         }
 
+        // Send the response.
         if let Err(e) = req.response_tx.send(response).await {
             shared.set_last_error(format!("UDS response: {e}"));
             tracing::error!("Failed to send UDS response: {}", e);
@@ -780,7 +778,6 @@ mod tests {
                 pending_reset: AtomicU8::new(RESET_NONE),
                 session_type: AtomicU8::new(0x01),
                 routine_status: AtomicU8::new(ROUTINE_IDLE),
-                diagnostic_activity: AtomicBool::new(false),
                 ethernet_connected: AtomicBool::new(false),
                 vin: Mutex::new(*VIN),
                 dtcs: Mutex::new(vec![]),
