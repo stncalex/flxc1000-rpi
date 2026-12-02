@@ -31,13 +31,13 @@ nix = { version = "0.29", features = ["mount", "process", "fs", "signal", "reboo
 heapless = "0.9"
 
 # ace — Automotive Communication Engine (UDS server + DoIP codecs)
-ace-server = { git = "https://github.com/samp-reston/ace.git", rev = "0706bef625fbde1d8fadbd84ea21bb8ee650f7e4", features = [
+ace-server = { git = "https://github.com/samp-reston/ace.git", rev = "7a5b61e9d5958d09299b268f9bc36dd706755ab4", features = [
     "std",
 ] }
-ace-doip = { git = "https://github.com/samp-reston/ace.git", rev = "0706bef625fbde1d8fadbd84ea21bb8ee650f7e4", features = [
+ace-doip = { git = "https://github.com/samp-reston/ace.git", rev = "7a5b61e9d5958d09299b268f9bc36dd706755ab4", features = [
     "std",
 ] }
-ace-sim = { git = "https://github.com/samp-reston/ace.git", rev = "0706bef625fbde1d8fadbd84ea21bb8ee650f7e4", features = [
+ace-sim = { git = "https://github.com/samp-reston/ace.git", rev = "7a5b61e9d5958d09299b268f9bc36dd706755ab4", features = [
     "std",
 ] }
 

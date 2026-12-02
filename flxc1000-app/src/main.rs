@@ -22,13 +22,18 @@ use ace_server::config::*;
 use ace_server::handler::ServerHandler;
 use ace_server::nrc::BuiltinNrc;
 use ace_server::security_provider::{SecurityError, SecurityProvider};
-use ace_server::server::{UdsServer, MAX_FRAME, MAX_OUTBOX};
+use ace_server::server::UdsServer;
 use ace_sim::clock::Instant as AceInstant;
-use ace_sim::io::NodeAddress;
+use ace_sim::io::{InboundFrame, NodeAddress};
 
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
 
 const ECU_ADDRESS: u16 = 0x1000;
+const MAX_FRAME: usize = 4096;
+const MAX_OUTBOX: usize = 16;
+type DiagnosticConfig = ServerConfig<8, 32, 64, 8>;
+type DiagnosticServer<H, S> =
+    UdsServer<MAX_FRAME, MAX_OUTBOX, 8, 32, 64, 8, 5_000, 50, 5_000, 10_000, 3, 16, 8, H, S>;
 const VIN: &[u8; 17] = b"FLXC1000TEST00001";
 
 /// App variant identification: DID 0xF100 = 0x000101
@@ -62,10 +67,15 @@ const DTC_CODE2: [u8; 3] = [0x03, 0x94, 0x47]; // 0x039447
 fn request_bootloader() -> std::io::Result<()> {
     let contents = fs::read_to_string(BOOT_STATE_PATH)?;
 
-    let mut new_contents = String::new();
+    fs::write(BOOT_STATE_PATH, bootloader_state(&contents)?)
+}
 
+fn bootloader_state(contents: &str) -> std::io::Result<String> {
+    let mut new_contents = String::new();
+    let mut found_mode = false;
     for line in contents.lines() {
         if line.starts_with("mode=") {
+            found_mode = true;
             new_contents.push_str("mode=bootloader\n");
         } else {
             new_contents.push_str(line);
@@ -73,7 +83,25 @@ fn request_bootloader() -> std::io::Result<()> {
         }
     }
 
-    fs::write(BOOT_STATE_PATH, new_contents)
+    if !found_mode {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "boot state is missing mode=",
+        ));
+    }
+    Ok(new_contents)
+}
+
+#[test]
+fn bootloader_state_requires_mode() {
+    assert_eq!(
+        bootloader_state("active=A\n").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        bootloader_state("active=A\nmode=app\n").unwrap(),
+        "active=A\nmode=bootloader\n"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +449,7 @@ fn handle_read_dtc(data: &[u8], shared: &SharedState) -> Vec<u8> {
 // Server config
 // ---------------------------------------------------------------------------
 
-fn app_server_config() -> ServerConfig {
+fn app_server_config() -> DiagnosticConfig {
     ServerConfig::new(ECU_ADDRESS, 0xFFFF)
         // Sessions
         .with_session(SessionConfig::default_session())
@@ -552,7 +580,7 @@ async fn main() {
         shared: Arc::clone(&shared),
     };
 
-    let mut server = UdsServer::new(
+    let mut server = DiagnosticServer::new(
         app_server_config(),
         handler,
         AppSecurity,
@@ -584,18 +612,26 @@ async fn main() {
                 0x14 => handle_clear_dtc(&req.data, &shared),
                 0x19 => handle_read_dtc(&req.data, &shared),
                 _ => {
-                    let src = NodeAddress(req.source_address as u32);
-                    let _ = server.handle(&src, &req.data, now);
-                    let _ = server.tick(now);
+                    let src = NodeAddress(u32::from(req.source_address));
+                    let frame = InboundFrame::new(
+                        src.clone(),
+                        NodeAddress(u32::from(req.target_address)),
+                        &req.data,
+                    );
+                    if let Err(error) = server.handle(&frame, now) {
+                        tracing::warn!(?error, "ACE failed to handle diagnostic request");
+                    }
+                    if let Err(error) = server.tick(now) {
+                        tracing::warn!(?error, "ACE diagnostic tick failed");
+                    }
                     shared
                         .session_type
                         .store(server.session_type(), Ordering::Relaxed);
 
-                    let mut outbox: heapless::Vec<
-                        (NodeAddress, heapless::Vec<u8, MAX_FRAME>),
-                        MAX_OUTBOX,
-                    > = heapless::Vec::new();
-                    server.drain_outbox(&mut outbox);
+                    let mut outbox = Default::default();
+                    if let Err(error) = server.drain_outbox(&mut outbox) {
+                        tracing::warn!(?error, "ACE failed to drain diagnostic responses");
+                    }
 
                     outbox
                         .into_iter()

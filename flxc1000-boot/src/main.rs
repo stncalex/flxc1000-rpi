@@ -23,9 +23,9 @@ use ace_server::config::*;
 use ace_server::handler::ServerHandler;
 use ace_server::nrc::BuiltinNrc;
 use ace_server::security_provider::{SecurityError, SecurityProvider};
-use ace_server::server::{UdsServer, MAX_FRAME, MAX_OUTBOX};
+use ace_server::server::UdsServer;
 use ace_sim::clock::{Duration as AceDuration, Instant as AceInstant};
-use ace_sim::io::NodeAddress;
+use ace_sim::io::{InboundFrame, NodeAddress};
 
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
 
@@ -649,7 +649,13 @@ impl SecurityProvider for BootSecurity {
 // Build the ace-server configuration for the Boot variant
 // ---------------------------------------------------------------------------
 
-fn boot_server_config() -> ServerConfig {
+const MAX_FRAME: usize = 4096;
+const MAX_OUTBOX: usize = 16;
+type DiagnosticConfig = ServerConfig<8, 32, 64, 8>;
+type DiagnosticServer<H, S> =
+    UdsServer<MAX_FRAME, MAX_OUTBOX, 8, 32, 64, 8, 5_000, 50, 5_000, 10_000, 3, 16, 8, H, S>;
+
+fn boot_server_config() -> DiagnosticConfig {
     ServerConfig::new(ECU_ADDRESS, 0xFFFF)
         // Sessions
         .with_session(SessionConfig::default_session())
@@ -766,7 +772,7 @@ async fn main() {
         last_block_sequence: None,
     };
 
-    let mut server = UdsServer::new(
+    let mut server = DiagnosticServer::new(
         boot_server_config(),
         handler,
         BootSecurity,
@@ -791,9 +797,18 @@ async fn main() {
             .session_type
             .store(server.session_type(), Ordering::Relaxed);
 
-        let src = NodeAddress(req.source_address as u32);
-        let _ = server.handle(&src, &req.data, now);
-        let _ = server.tick(now);
+        let src = NodeAddress(u32::from(req.source_address));
+        let frame = InboundFrame::new(
+            src.clone(),
+            NodeAddress(u32::from(req.target_address)),
+            &req.data,
+        );
+        if let Err(error) = server.handle(&frame, now) {
+            tracing::warn!(?error, "ACE failed to handle diagnostic request");
+        }
+        if let Err(error) = server.tick(now) {
+            tracing::warn!(?error, "ACE diagnostic tick failed");
+        }
 
         // Update session_type after handle (may have changed)
         shared
@@ -801,9 +816,10 @@ async fn main() {
             .store(server.session_type(), Ordering::Relaxed);
 
         // Drain outbox → collect response for this tester
-        let mut outbox: heapless::Vec<(NodeAddress, heapless::Vec<u8, MAX_FRAME>), MAX_OUTBOX> =
-            heapless::Vec::new();
-        server.drain_outbox(&mut outbox);
+        let mut outbox = Default::default();
+        if let Err(error) = server.drain_outbox(&mut outbox) {
+            tracing::warn!(?error, "ACE failed to drain diagnostic responses");
+        }
 
         let response: Vec<u8> = outbox
             .into_iter()
@@ -1110,5 +1126,52 @@ mod test {
             validate_block_sequence(Some(255), 0).unwrap(),
             BlockAction::Write
         );
+    }
+
+    #[test]
+    fn download_handler_errors_are_sent_as_negative_responses() {
+        struct TestSecurity;
+        impl SecurityProvider for TestSecurity {
+            fn generate_seed(&mut self, _: u8, buf: &mut [u8]) -> Result<usize, SecurityError> {
+                buf[..4].copy_from_slice(&[1, 2, 3, 4]);
+                Ok(4)
+            }
+
+            fn validate_key(&self, _: u8, _: &[u8], _: &[u8]) -> Result<(), SecurityError> {
+                Ok(())
+            }
+        }
+
+        let handler = BootHandler {
+            shared: Arc::new(SharedState {
+                pending_reset: AtomicU8::new(RESET_NONE),
+                session_type: AtomicU8::new(1),
+                update_active: AtomicBool::new(false),
+            }),
+            transfer_file: None,
+            expected_size: 0,
+            received_size: 0,
+            target_slot: None,
+            last_block_sequence: None,
+        };
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0e80);
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, TestSecurity, ecu.clone());
+        let mut exchange = |data: &[u8]| {
+            let frame = InboundFrame::new(tester.clone(), ecu.clone(), data);
+            server.handle(&frame, AceInstant::ZERO).unwrap();
+            let mut outbox = Default::default();
+            server.drain_outbox(&mut outbox).unwrap();
+            assert_eq!(outbox.len(), 1);
+            assert_eq!(outbox[0].0, tester);
+            outbox[0].1.to_vec()
+        };
+        assert_eq!(exchange(&[0x10, 2])[0], 0x50);
+        assert_eq!(exchange(&[0x27, 3])[0], 0x67);
+        assert_eq!(exchange(&[0x27, 4, 0, 0, 0, 0])[0], 0x67);
+        assert_eq!(exchange(&[0x34, 0, 0x11, 0, 0]), [0x7f, 0x34, 0x31]);
+        assert_eq!(exchange(&[0x36, 1, 0]), [0x7f, 0x36, 0x24]);
+        assert_eq!(exchange(&[0x37]), [0x7f, 0x37, 0x24]);
     }
 }
