@@ -50,7 +50,8 @@ pub async fn handle_connection(
     tracing::info!(?peer, "DoIP TCP connection accepted");
 
     let mut state = ConnectionState::AwaitingActivation;
-    let mut buf = vec![0u8; 8 + MAX_PAYLOAD_SIZE as usize];
+    let mut buf = vec![0u8; DoipHeader::SIZE + MAX_PAYLOAD_SIZE as usize];
+    let mut receive_buffer: Vec<u8> = Vec::new();
     let mut last_activity = Instant::now();
 
     loop {
@@ -69,15 +70,23 @@ pub async fn handle_connection(
                     }
                     Ok(n) => {
                         last_activity = Instant::now();
-                        if let Err(e) = process_tcp_data(
-                            &buf[..n],
+
+                        receive_buffer.extend_from_slice(&buf[..n]);
+
+                        match process_tcp_data(
+                            &receive_buffer,
                             &mut stream,
                             &mut state,
                             ecu_address,
                             &uds_tx,
                         ).await {
-                            tracing::error!(?peer, "Error processing TCP data: {}", e);
-                            break;
+                            Ok(consumed) => {
+                                receive_buffer.drain(..consumed);
+                            }
+                            Err(e) => {
+                                tracing::error!(?peer, "Error processing data: {}", e);
+                                break;
+                            }
                         }
                     }
                     Err(e) => {
@@ -96,7 +105,7 @@ async fn process_tcp_data(
     state: &mut ConnectionState,
     ecu_address: u16,
     uds_tx: &mpsc::Sender<UdsRequest>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut offset = 0;
 
     while offset + DoipHeader::SIZE <= data.len() {
@@ -105,9 +114,18 @@ async fn process_tcp_data(
             None => break,
         };
 
+        if !header.is_valid() {
+            return Err("Invalid DoIP header".into());
+        }
+
+        if header.payload_length > MAX_PAYLOAD_SIZE {
+            return Err("DoIP payload exceeds maximum size".into());
+        }
+
         let total_len = DoipHeader::SIZE + header.payload_length as usize;
+
         if offset + total_len > data.len() {
-            tracing::warn!("Incomplete DoIP message, waiting for more data");
+            tracing::debug!("Incomplete DoIP message, waiting for more data");
             break;
         }
 
@@ -138,7 +156,7 @@ async fn process_tcp_data(
         offset += total_len;
     }
 
-    Ok(())
+    Ok(offset)
 }
 
 async fn handle_routing_activation(
@@ -235,6 +253,371 @@ async fn handle_diagnostic_message(
             stream.write_all(&resp_msg.encode()).await?;
         }
     }
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let addr = listener.local_addr().unwrap();
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn incomplete_header_is_not_consumed() {
+        let (_client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let data = [0x02, 0xFD, 0x80, 0x01];
+
+        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, 0);
+    }
+
+    #[tokio::test]
+    async fn incomplete_payload_is_not_consumed() {
+        let (_client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let header = DoipHeader::new(PayloadType::DiagnosticMessage, 10);
+
+        let mut data = header.encode().to_vec();
+        data.extend_from_slice(&[0x01, 0x02, 0x03]);
+
+        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, 0);
+    }
+
+    #[tokio::test]
+    async fn complete_message_is_consumed() {
+        let (mut client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let header = DoipHeader::new(PayloadType::AliveCheckRequest, 0);
+
+        let data = header.encode();
+
+        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, data.len());
+
+        let expected = AliveCheckResponse {
+            source_address: 0x1000,
+        }
+        .encode();
+
+        let mut response = vec![0u8; expected.len()];
+
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response, expected);
+    }
+
+    #[tokio::test]
+    async fn multiple_messages_are_consumed() {
+        let (mut client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let header = DoipHeader::new(PayloadType::AliveCheckRequest, 0);
+
+        let mut data = header.encode().to_vec();
+        data.extend_from_slice(&header.encode());
+
+        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, data.len());
+
+        let expected = AliveCheckResponse {
+            source_address: 0x1000,
+        }
+        .encode();
+
+        let mut response = vec![0u8; expected.len() * 2];
+
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response, expected.repeat(2));
+    }
+
+    #[tokio::test]
+    async fn incomplete_trailing_message_is_preserved() {
+        let (mut client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let header = DoipHeader::new(PayloadType::AliveCheckRequest, 0);
+
+        let mut data = header.encode().to_vec();
+        data.extend_from_slice(&header.encode()[..4]);
+
+        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, 8);
+
+        data.drain(..consumed);
+
+        assert_eq!(data.len(), 4);
+        assert_eq!(&data[..], &header.encode()[..4]);
+
+        let expected = AliveCheckResponse {
+            source_address: 0x1000,
+        }
+        .encode();
+
+        let mut response = vec![0u8; expected.len()];
+
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response, expected);
+    }
+
+    #[tokio::test]
+    async fn fragment_message_is_reassembled() {
+        let (mut client, server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let task = tokio::spawn(handle_connection(server, 0x1000, uds_tx));
+
+        let data = DoipHeader::new(PayloadType::AliveCheckRequest, 0).encode();
+
+        client.write_all(&data[..4]).await.unwrap();
+
+        let mut byte = [0u8; 1];
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.read(&mut byte),)
+                .await
+                .is_err()
+        );
+
+        client.write_all(&data[4..]).await.unwrap();
+
+        let expected = AliveCheckResponse {
+            source_address: 0x1000,
+        }
+        .encode();
+
+        let mut response = vec![0u8; expected.len()];
+
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response, expected);
+
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_uds_request_is_reassembled() {
+        let (mut client, server) = tcp_pair().await;
+        let (uds_tx, mut uds_rx) = mpsc::channel(1);
+
+        let task = tokio::spawn(handle_connection(server, 0x1000, uds_tx));
+
+        let mut activation = DoipHeader::new(PayloadType::RoutingActivationRequest, 7)
+            .encode()
+            .to_vec();
+
+        activation.extend_from_slice(&[0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        client.write_all(&activation).await.unwrap();
+
+        let mut activation_response = [0u8; 17];
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            client.read_exact(&mut activation_response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let mut uds_data = vec![0xAA; 4095];
+        uds_data[0] = 0x36;
+        uds_data[1] = 0x01;
+
+        let message = DiagnosticMessage {
+            source_address: 0x0E00,
+            target_address: 0x1000,
+            user_data: uds_data.clone(),
+        }
+        .encode();
+
+        let split = message.len() / 2;
+
+        client.write_all(&message[..split]).await.unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), uds_rx.recv(),)
+                .await
+                .is_err()
+        );
+
+        client.write_all(&message[split..]).await.unwrap();
+
+        let request = tokio::time::timeout(Duration::from_secs(1), uds_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(request.source_address, 0x0E00);
+        assert_eq!(request.target_address, 0x1000);
+        assert_eq!(request.data.len(), 4095);
+        assert_eq!(request.data, uds_data);
+
+        request.response_tx.send(vec![0x76, 0x01]).await.unwrap();
+
+        let expected = DiagnosticMessage {
+            source_address: 0x1000,
+            target_address: 0x0E00,
+            user_data: vec![0x76, 0x01],
+        }
+        .encode();
+
+        let mut ack = [0u8; 13];
+        let mut response = vec![0u8; expected.len()];
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            client.read_exact(&mut ack).await.unwrap();
+            client.read_exact(&mut response).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(response, expected);
+
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_header_is_rejected() {
+        let (_client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let mut data = DoipHeader::new(PayloadType::AliveCheckRequest, 0).encode();
+
+        data[1] = 0x00;
+
+        let result = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx).await;
+
+        assert!(result.is_err());
+
+        assert_eq!(result.unwrap_err().to_string(), "Invalid DoIP header");
+    }
+
+    #[tokio::test]
+    async fn oversized_payload_is_rejected() {
+        let (_client, mut server) = tcp_pair().await;
+        let (uds_tx, _uds_rx) = mpsc::channel(1);
+
+        let mut state = ConnectionState::AwaitingActivation;
+
+        let data = DoipHeader::new(PayloadType::DiagnosticMessage, MAX_PAYLOAD_SIZE + 1).encode();
+
+        let result = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx).await;
+
+        assert!(result.is_err());
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "DoIP payload exceeds maximum size"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_with_incomplete_message() {
+        let (mut client, server) = tcp_pair().await;
+        let (uds_tx, mut uds_rx) = mpsc::channel(1);
+
+        let task = tokio::spawn(handle_connection(server, 0x1000, uds_tx));
+
+        let mut activation = DoipHeader::new(PayloadType::RoutingActivationRequest, 7)
+            .encode()
+            .to_vec();
+
+        activation.extend_from_slice(&[0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        client.write_all(&activation).await.unwrap();
+
+        let mut activation_response = [0u8; 17];
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            client.read_exact(&mut activation_response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let header = DoipHeader::new(PayloadType::DiagnosticMessage, 100).encode();
+
+        client.write_all(&header).await.unwrap();
+
+        client
+            .write_all(&[0x0E, 0x00, 0x10, 0x00, 0x36, 0x01])
+            .await
+            .unwrap();
+
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(uds_rx.recv().await.is_none());
+    }
 }
