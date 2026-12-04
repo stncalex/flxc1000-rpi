@@ -17,7 +17,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ace_server::config::*;
 use ace_server::handler::ServerHandler;
@@ -28,6 +28,7 @@ use ace_sim::clock::{Duration as AceDuration, Instant as AceInstant};
 use ace_sim::io::{InboundFrame, NodeAddress};
 
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
+use flxc1000_doip::DoipEvent;
 
 const ECU_ADDRESS: u16 = 0x1000;
 const VIN: &[u8; 17] = b"FLXC1000TEST00001";
@@ -284,22 +285,72 @@ struct SharedState {
 // ServerHandler — application-level UDS hooks
 // ---------------------------------------------------------------------------
 
-struct BootHandler {
-    shared: Arc<SharedState>,
+#[derive(Default)]
+struct TransferState {
     transfer_file: Option<File>,
     expected_size: usize,
     received_size: usize,
     target_slot: Option<AppSlot>,
     last_block_sequence: Option<u8>,
+    owner_connection_id: Option<u64>,
+}
+
+impl TransferState {
+    fn reset(&mut self) {
+        *self = Self::default(); // Replaces the entire transfer state with its default values.
+    }
+}
+
+fn handle_session_transition(
+    previous_session: u8,
+    current_session: u8,
+    transfer: &Mutex<TransferState>,
+    shared: &SharedState,
+) {
+    if previous_session == 0x02 && current_session != 0x02 {
+        let mut transfer = transfer.lock().unwrap();
+
+        if transfer.transfer_file.is_some() {
+            tracing::info!(
+                previous_session,
+                current_session,
+                "Leaving programming session, aborting active download"
+            );
+            transfer.reset();
+
+            shared.update_active.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+fn handle_disconnect(connection_id: u64, transfer: &Mutex<TransferState>, shared: &SharedState) {
+    let mut transfer = transfer.lock().unwrap();
+
+    if transfer.owner_connection_id == Some(connection_id) {
+        transfer.reset();
+
+        shared.update_active.store(false, Ordering::Relaxed);
+
+        tracing::info!(connection_id, "Abandoned download aborted");
+    }
+}
+
+fn transfer_owned_by_other(connection_id: u64, transfer: &Mutex<TransferState>) -> bool {
+    let transfer = transfer.lock().unwrap();
+
+    transfer
+        .owner_connection_id
+        .is_some_and(|owner| owner != connection_id)
+}
+
+struct BootHandler {
+    shared: Arc<SharedState>,
+    transfer: Arc<Mutex<TransferState>>,
 }
 
 impl BootHandler {
     fn reset_transfer_state(&mut self) {
-        self.transfer_file = None;
-        self.target_slot = None;
-        self.expected_size = 0;
-        self.received_size = 0;
-        self.last_block_sequence = None;
+        self.transfer.lock().unwrap().reset();
 
         self.shared.update_active.store(false, Ordering::Relaxed);
     }
@@ -405,13 +456,17 @@ impl ServerHandler for BootHandler {
             BuiltinNrc::GeneralProgrammingFailure
         })?;
 
-        self.transfer_file = Some(file);
-        self.target_slot = Some(target_slot);
-        self.expected_size = expected_size;
-        self.received_size = 0;
+        {
+            let mut transfer = self.transfer.lock().unwrap();
 
-        // Start the update light show
-        self.shared.update_active.store(true, Ordering::Relaxed);
+            transfer.transfer_file = Some(file);
+            transfer.target_slot = Some(target_slot);
+            transfer.expected_size = expected_size;
+            transfer.received_size = 0;
+
+            // Start the update light show
+            self.shared.update_active.store(true, Ordering::Relaxed);
+        }
 
         // lengthFormatIdentifier: 0x40 (4 bytes for maxNumberOfBlockLength)
         // maxNumberOfBlockLength: 0x00000FFF (4095 bytes)
@@ -429,12 +484,14 @@ impl ServerHandler for BootHandler {
         data: &[u8],
         _buf: &mut [u8],
     ) -> Result<usize, BuiltinNrc> {
+        let mut transfer = self.transfer.lock().unwrap();
+
         // TransferData requires an active download.
-        if self.transfer_file.is_none() {
+        if transfer.transfer_file.is_none() {
             return Err(BuiltinNrc::RequestSequenceError);
         }
 
-        match validate_block_sequence(self.last_block_sequence, block_sequence_counter)? {
+        match validate_block_sequence(transfer.last_block_sequence, block_sequence_counter)? {
             BlockAction::Duplicate => {
                 tracing::info!(
                     block = block_sequence_counter,
@@ -448,20 +505,27 @@ impl ServerHandler for BootHandler {
             BlockAction::Write => {}
         }
 
-        let file = self
+        let transfer = &mut *transfer;
+
+        let file = transfer
             .transfer_file
             .as_mut()
             .ok_or(BuiltinNrc::RequestSequenceError)?;
 
-        write_transfer_chunk(file, &mut self.received_size, self.expected_size, data)?;
+        write_transfer_chunk(
+            file,
+            &mut transfer.received_size,
+            transfer.expected_size,
+            data,
+        )?;
 
         // Only advance the sequence after the write succeeds.
-        self.last_block_sequence = Some(block_sequence_counter);
+        transfer.last_block_sequence = Some(block_sequence_counter);
 
         tracing::info!(
             block = block_sequence_counter,
             bytes = data.len(),
-            total = self.received_size,
+            total = transfer.received_size,
             "TransferData: wrote block to update file"
         );
 
@@ -473,29 +537,34 @@ impl ServerHandler for BootHandler {
         _parameter_record: &[u8],
         _buf: &mut [u8],
     ) -> Result<usize, BuiltinNrc> {
-        // 1. Take ownership of the downloaded file.
-        let file = match self.transfer_file.take() {
-            Some(file) => file,
-            None => {
-                self.reset_transfer_state();
-                return Err(BuiltinNrc::RequestSequenceError);
-            }
+        // 1. Take ownership of the downloaded file and transfer metadata.
+        let (file, target_slot, expected_size, received_size) = {
+            let mut transfer = self.transfer.lock().unwrap();
+
+            let file = match transfer.transfer_file.take() {
+                Some(file) => file,
+                None => {
+                    transfer.reset();
+
+                    self.shared.update_active.store(false, Ordering::Relaxed);
+
+                    return Err(BuiltinNrc::RequestSequenceError);
+                }
+            };
+
+            let target_slot = transfer.target_slot.take();
+            let expected_size = transfer.expected_size;
+            let received_size = transfer.received_size;
+
+            transfer.reset();
+
+            // Stop the update animation, including if finalization fails.
+            self.shared.update_active.store(false, Ordering::Relaxed);
+
+            (file, target_slot, expected_size, received_size)
         };
 
-        // Stop the update animation when the transfer exits,
-        // including if finalization fails.
-        self.shared.update_active.store(false, Ordering::Relaxed);
-
-        // Clear the remaining transfer state before finalization
-        // Keep these values locally because finalization still neds them
-
-        let target_slot = self.target_slot.take();
-        let expected_size = self.expected_size;
-        let received_size = self.received_size;
-
-        self.reset_transfer_state();
-
-        // 2: Verify that the complete binary was received
+        // 2. Verify that the complete binary was received
         if let Err(error) = validate_download_size(expected_size, received_size) {
             tracing::error!(
                 expected = expected_size,
@@ -651,6 +720,7 @@ impl SecurityProvider for BootSecurity {
 
 const MAX_FRAME: usize = 4096;
 const MAX_OUTBOX: usize = 16;
+const DIAGNOSTIC_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 type DiagnosticConfig = ServerConfig<8, 32, 64, 8>;
 type DiagnosticServer<H, S> =
     UdsServer<MAX_FRAME, MAX_OUTBOX, 8, 32, 64, 8, 5_000, 50, 5_000, 10_000, 3, 16, 8, H, S>;
@@ -763,13 +833,11 @@ async fn main() {
 
     rgb::spawn_update_task(Arc::clone(&shared));
 
+    let transfer = Arc::new(Mutex::new(TransferState::default()));
+
     let handler = BootHandler {
         shared: Arc::clone(&shared),
-        transfer_file: None,
-        expected_size: 0,
-        received_size: 0,
-        target_slot: None,
-        last_block_sequence: None,
+        transfer: Arc::new(Mutex::new(TransferState::default())),
     };
 
     let mut server = DiagnosticServer::new(
@@ -780,9 +848,57 @@ async fn main() {
     );
 
     let boot_time = std::time::Instant::now();
+
+    let mut diagnostic_tick = tokio::time::interval(DIAGNOSTIC_TICK_INTERVAL);
+
+    diagnostic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     tracing::info!("Boot ECU ready, waiting for diagnostic requests");
 
-    while let Some(req) = uds_rx.recv().await {
+    loop {
+        let req = tokio::select! {
+            event = uds_rx.recv() => {
+                match event {
+                    Some(DoipEvent::Request(req)) => req,
+
+                    Some(DoipEvent::Disconnected { connection_id }) => {
+                        tracing::info!(
+                            connection_id,
+                            "Diagnostic connection disconnected"
+                        );
+
+                        handle_disconnect(connection_id, &transfer, &shared);
+
+                        continue;
+                    }
+
+                    None => break,
+                }
+            }
+            _ = diagnostic_tick.tick() => {
+                let now = ace_now(&boot_time);
+                let previous_session = server.session_type();
+
+                if let Err(error) = server.tick(now) {
+                    tracing::warn!(?error, "ACE diagnostic tick failed");
+                }
+
+                handle_session_transition(
+                    previous_session,
+                    server.session_type(),
+                    &transfer,
+                    &shared,
+                );
+
+                shared.session_type.store(
+                    server.session_type(),
+                    Ordering::Relaxed,
+                );
+
+                continue;
+            }
+        };
+
         tracing::debug!(
             src = format_args!("0x{:04X}", req.source_address),
             tgt = format_args!("0x{:04X}", req.target_address),
@@ -791,11 +907,28 @@ async fn main() {
         );
 
         let now = ace_now(&boot_time);
+        let previous_session = server.session_type();
+
+        if let Err(error) = server.tick(now) {
+            tracing::warn!(?error, "ACE diagnostic tick failed");
+        }
+
+        handle_session_transition(previous_session, server.session_type(), &transfer, &shared);
 
         // Keep session_type in shared state up to date for DID 0xF186
         shared
             .session_type
             .store(server.session_type(), Ordering::Relaxed);
+
+        let transfer_owned_by_other = transfer_owned_by_other(req.connection_id, &transfer);
+
+        if transfer_owned_by_other && matches!(req.data.first(), Some(0x34 | 0x36 | 0x37)) {
+            if let Err(error) = req.response_tx.send(vec![0x7F, req.data[0], 0x21]).await {
+                tracing::warn!(?error, "Failed to send UDS response");
+            }
+
+            continue;
+        }
 
         let src = NodeAddress(u32::from(req.source_address));
         let frame = InboundFrame::new(
@@ -803,12 +936,14 @@ async fn main() {
             NodeAddress(u32::from(req.target_address)),
             &req.data,
         );
+
+        let previous_session = server.session_type();
+
         if let Err(error) = server.handle(&frame, now) {
             tracing::warn!(?error, "ACE failed to handle diagnostic request");
         }
-        if let Err(error) = server.tick(now) {
-            tracing::warn!(?error, "ACE diagnostic tick failed");
-        }
+
+        handle_session_transition(previous_session, server.session_type(), &transfer, &shared);
 
         // Update session_type after handle (may have changed)
         shared
@@ -826,6 +961,16 @@ async fn main() {
             .find(|(dst, _)| dst == &src)
             .map(|(_, data)| data.to_vec())
             .unwrap_or_default();
+
+        if req.data.first() == Some(&0x34) && response.first() == Some(&0x74) {
+            let mut transfer = transfer.lock().unwrap();
+
+            if transfer.transfer_file.is_some() {
+                transfer.owner_connection_id = Some(req.connection_id);
+
+                tracing::info!(connection_id = req.connection_id, "Download owner assigned");
+            }
+        }
 
         tracing::debug!(data = format_args!("{:02X?}", &response), "UDS response");
 
@@ -852,6 +997,39 @@ async fn main() {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    const TEST_TRANSFER_OWNER: u64 = 1;
+    const TEST_OTHER_CONNECTION: u64 = 2;
+
+    fn active_transfer_fixture() -> (Arc<SharedState>, Arc<Mutex<TransferState>>) {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x02),
+            update_active: AtomicBool::new(true),
+        });
+
+        let transfer = Arc::new(Mutex::new(TransferState {
+            transfer_file: Some(File::open(std::env::current_exe().unwrap()).unwrap()),
+            expected_size: 100,
+            received_size: 40,
+            target_slot: Some(AppSlot::V2),
+            last_block_sequence: Some(1),
+            owner_connection_id: Some(TEST_TRANSFER_OWNER),
+        }));
+
+        (shared, transfer)
+    }
+
+    fn assert_transfer_reset(transfer: &Mutex<TransferState>) {
+        let transfer = transfer.lock().unwrap();
+
+        assert!(transfer.transfer_file.is_none());
+        assert!(transfer.target_slot.is_none());
+        assert_eq!(transfer.expected_size, 0);
+        assert_eq!(transfer.received_size, 0);
+        assert!(transfer.last_block_sequence.is_none());
+        assert!(transfer.owner_connection_id.is_none());
+    }
 
     #[test]
     fn test_complete_download() {
@@ -1145,15 +1323,12 @@ mod test {
         let handler = BootHandler {
             shared: Arc::new(SharedState {
                 pending_reset: AtomicU8::new(RESET_NONE),
-                session_type: AtomicU8::new(1),
+                session_type: AtomicU8::new(0x01),
                 update_active: AtomicBool::new(false),
             }),
-            transfer_file: None,
-            expected_size: 0,
-            received_size: 0,
-            target_slot: None,
-            last_block_sequence: None,
+            transfer: Arc::new(Mutex::new(TransferState::default())),
         };
+
         let ecu = NodeAddress(u32::from(ECU_ADDRESS));
         let tester = NodeAddress(0x0e80);
         let mut server =
@@ -1173,5 +1348,420 @@ mod test {
         assert_eq!(exchange(&[0x34, 0, 0x11, 0, 0]), [0x7f, 0x34, 0x31]);
         assert_eq!(exchange(&[0x36, 1, 0]), [0x7f, 0x36, 0x24]);
         assert_eq!(exchange(&[0x37]), [0x7f, 0x37, 0x24]);
+    }
+
+    #[test]
+    fn programming_session_expires_after_innactivity() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester, ecu, &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        server.tick(AceInstant::from_micros(6_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+    }
+
+    #[test]
+    fn extended_session_expires_after_innactivity() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester, ecu, &[0x10, 0x03]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x03);
+
+        server.tick(AceInstant::from_micros(6_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+    }
+
+    #[test]
+    fn session_remains_active_before_s3_expiration() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester, ecu, &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        server.tick(AceInstant::from_micros(4_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        server.tick(AceInstant::from_micros(6_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+    }
+
+    #[test]
+    fn tester_present_refreshes_s3_timer() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester.clone(), ecu.clone(), &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        let tester_present = InboundFrame::new(tester, ecu, &[0x3E, 0x00]);
+
+        server
+            .handle(&tester_present, AceInstant::from_micros(4_000_000))
+            .unwrap();
+
+        server.tick(AceInstant::from_micros(6_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        server.tick(AceInstant::from_micros(10_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+    }
+
+    #[test]
+    fn late_request_cannot_revive_expired_session() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester.clone(), ecu.clone(), &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        let now = AceInstant::from_micros(6_000_000);
+
+        server.tick(now).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+
+        let tester_present = InboundFrame::new(tester, ecu, &[0x3E, 0x00]);
+
+        server.handle(&tester_present, now).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+    }
+
+    #[test]
+    fn shared_session_state_reflects_expiration() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester, ecu, &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        shared
+            .session_type
+            .store(server.session_type(), Ordering::Relaxed);
+
+        assert_eq!(shared.session_type.load(Ordering::Relaxed), 0x02);
+
+        server.tick(AceInstant::from_micros(6_000_000)).unwrap();
+
+        shared
+            .session_type
+            .store(server.session_type(), Ordering::Relaxed);
+
+        assert_eq!(server.session_type(), 0x01);
+
+        assert_eq!(shared.session_type.load(Ordering::Relaxed), 0x01);
+    }
+
+    #[test]
+    fn leaving_programming_sessions_aborts_download() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        handle_session_transition(0x02, 0x01, &transfer, &shared);
+
+        assert_transfer_reset(&transfer);
+
+        assert!(!shared.update_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn s3_expiration_aborts_download() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::clone(&transfer),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester, ecu, &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        let previous_session = server.session_type();
+
+        server.tick(AceInstant::from_micros(6_000_000)).unwrap();
+
+        assert_eq!(server.session_type(), 0x01);
+
+        handle_session_transition(previous_session, server.session_type(), &transfer, &shared);
+
+        assert_transfer_reset(&transfer);
+
+        assert!(!shared.update_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn owner_disconnect_aborts_download() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        handle_disconnect(TEST_TRANSFER_OWNER, &transfer, &shared);
+
+        assert_transfer_reset(&transfer);
+
+        assert!(!shared.update_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unrelated_disconnect_preserves_download() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        handle_disconnect(TEST_OTHER_CONNECTION, &transfer, &shared);
+
+        let transfer = transfer.lock().unwrap();
+
+        assert!(transfer.transfer_file.is_some());
+
+        assert_eq!(transfer.owner_connection_id, Some(TEST_TRANSFER_OWNER),);
+
+        assert_eq!(transfer.expected_size, 100);
+        assert_eq!(transfer.received_size, 40);
+        assert_eq!(transfer.last_block_sequence, Some(1));
+
+        assert!(shared.update_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn transfer_ownership_is_enforced() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        assert!(!transfer_owned_by_other(TEST_TRANSFER_OWNER, &transfer,));
+
+        assert!(transfer_owned_by_other(TEST_OTHER_CONNECTION, &transfer,));
+
+        handle_disconnect(TEST_TRANSFER_OWNER, &transfer, &shared);
+
+        assert!(!transfer_owned_by_other(TEST_OTHER_CONNECTION, &transfer,));
+    }
+
+    #[test]
+    fn abandoned_transfer_cannot_be_resumed() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        let mut handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::clone(&transfer),
+        };
+
+        handle_disconnect(TEST_TRANSFER_OWNER, &transfer, &shared);
+
+        let mut response_buffer = [0u8; 16];
+
+        let result = handler.transfer_data(2, &[0xAA, 0xBB], &mut response_buffer);
+
+        assert!(matches!(result, Err(BuiltinNrc::RequestSequenceError),));
+
+        let result = handler.request_transfer_exit(&[], &mut response_buffer);
+
+        assert!(matches!(result, Err(BuiltinNrc::RequestSequenceError),));
+
+        assert_transfer_reset(&transfer);
+    }
+
+    #[test]
+    fn update_animation_stops_after_session_cleanup() {
+        let (shared, transfer) = active_transfer_fixture();
+
+        handle_session_transition(0x02, 0x02, &transfer, &shared);
+
+        assert!(shared.update_active.load(Ordering::Relaxed));
+
+        assert!(transfer.lock().unwrap().transfer_file.is_some());
+
+        handle_session_transition(0x02, 0x03, &transfer, &shared);
+
+        assert!(!shared.update_active.load(Ordering::Relaxed));
+
+        assert_transfer_reset(&transfer);
+    }
+
+    #[tokio::test]
+    async fn periodic_tick_expires_session_without_requests() {
+        let shared = Arc::new(SharedState {
+            pending_reset: AtomicU8::new(RESET_NONE),
+            session_type: AtomicU8::new(0x01),
+            update_active: AtomicBool::new(false),
+        });
+
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::new(Mutex::new(TransferState::default())),
+        };
+
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let tester = NodeAddress(0x0E80);
+
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+
+        let frame = InboundFrame::new(tester, ecu, &[0x10, 0x02]);
+
+        server.handle(&frame, AceInstant::ZERO).unwrap();
+
+        assert_eq!(server.session_type(), 0x02);
+
+        let (_uds_tx, mut uds_rx) = tokio::sync::mpsc::channel::<u8>(1);
+
+        let mut diagnostic_tick = tokio::time::interval(DIAGNOSTIC_TICK_INTERVAL);
+
+        diagnostic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut elapsed_us = 0u64;
+        let mut tick_count = 0;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    request = uds_rx.recv() => {
+                        panic!(
+                            "Unexpected diagnostic request: {:?}",
+                            request
+                        );
+                    }
+
+                    _ = diagnostic_tick.tick() => {
+                        elapsed_us += 1_000_000;
+                        tick_count += 1;
+
+                        server.tick(
+                            AceInstant::from_micros(elapsed_us)
+                        ).unwrap();
+
+                        shared.session_type.store(
+                            server.session_type(),
+                            Ordering::Relaxed,
+                        );
+
+                        if server.session_type() == 0x01 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Diagnostic session did not expire");
+
+        assert_eq!(server.session_type(), 0x01);
+
+        assert_eq!(shared.session_type.load(Ordering::Relaxed), 0x01);
+
+        assert_eq!(tick_count, 6);
     }
 }

@@ -16,4 +16,5 @@ pub mod header;
 pub mod message;
 pub mod server;
 
+pub use connection::DoipEvent;
 pub use server::DoipServer;

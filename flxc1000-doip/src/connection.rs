@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,13 +25,22 @@ use crate::message::*;
 const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PAYLOAD_SIZE: u32 = 64 * 1024; // 64 KiB max payload
 
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A request from the DoIP layer to the UDS layer
 #[derive(Debug)]
 pub struct UdsRequest {
+    pub connection_id: u64,
     pub source_address: u16,
     pub target_address: u16,
     pub data: Vec<u8>,
     pub response_tx: mpsc::Sender<Vec<u8>>,
+}
+
+#[derive(Debug)]
+pub enum DoipEvent {
+    Request(UdsRequest),
+    Disconnected { connection_id: u64 },
 }
 
 /// State of a single TCP connection
@@ -44,9 +54,10 @@ enum ConnectionState {
 pub async fn handle_connection(
     mut stream: TcpStream,
     ecu_address: u16,
-    uds_tx: mpsc::Sender<UdsRequest>,
+    uds_tx: mpsc::Sender<DoipEvent>,
 ) {
     let peer = stream.peer_addr().ok();
+    let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     tracing::info!(?peer, "DoIP TCP connection accepted");
 
     let mut state = ConnectionState::AwaitingActivation;
@@ -78,6 +89,7 @@ pub async fn handle_connection(
                             &mut stream,
                             &mut state,
                             ecu_address,
+                            connection_id,
                             &uds_tx,
                         ).await {
                             Ok(consumed) => {
@@ -97,6 +109,14 @@ pub async fn handle_connection(
             }
         }
     }
+
+    if let Err(error) = uds_tx.send(DoipEvent::Disconnected { connection_id }).await {
+        tracing::debug!(
+            connection_id,
+            ?error,
+            "Failed to send disconnect notification"
+        );
+    }
 }
 
 async fn process_tcp_data(
@@ -104,7 +124,8 @@ async fn process_tcp_data(
     stream: &mut TcpStream,
     state: &mut ConnectionState,
     ecu_address: u16,
-    uds_tx: &mpsc::Sender<UdsRequest>,
+    connection_id: u64,
+    uds_tx: &mpsc::Sender<DoipEvent>,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut offset = 0;
 
@@ -136,7 +157,15 @@ async fn process_tcp_data(
                 handle_routing_activation(payload, stream, state, ecu_address).await?;
             }
             Some(PayloadType::DiagnosticMessage) => {
-                handle_diagnostic_message(payload, stream, state, ecu_address, uds_tx).await?;
+                handle_diagnostic_message(
+                    payload,
+                    stream,
+                    state,
+                    ecu_address,
+                    connection_id,
+                    uds_tx,
+                )
+                .await?;
             }
             Some(PayloadType::AliveCheckRequest) => {
                 let resp = AliveCheckResponse {
@@ -197,7 +226,8 @@ async fn handle_diagnostic_message(
     stream: &mut TcpStream,
     state: &mut ConnectionState,
     ecu_address: u16,
-    uds_tx: &mpsc::Sender<UdsRequest>,
+    connection_id: u64,
+    uds_tx: &mpsc::Sender<DoipEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tester_address = match state {
         ConnectionState::Active { tester_address } => *tester_address,
@@ -231,6 +261,7 @@ async fn handle_diagnostic_message(
     // Forward UDS request and await response
     let (resp_tx, mut resp_rx) = mpsc::channel::<Vec<u8>>(1);
     let uds_req = UdsRequest {
+        connection_id,
         source_address: msg.source_address,
         target_address: msg.target_address,
         data: msg.user_data,
@@ -238,7 +269,7 @@ async fn handle_diagnostic_message(
     };
 
     uds_tx
-        .send(uds_req)
+        .send(DoipEvent::Request(uds_req))
         .await
         .map_err(|_| "UDS handler closed")?;
 
@@ -259,6 +290,7 @@ async fn handle_diagnostic_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const TEST_CONNECTION_ID: u64 = 1;
     use tokio::net::TcpListener;
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -281,9 +313,16 @@ mod tests {
 
         let data = [0x02, 0xFD, 0x80, 0x01];
 
-        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
-            .await
-            .unwrap();
+        let consumed = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(consumed, 0);
     }
@@ -300,9 +339,16 @@ mod tests {
         let mut data = header.encode().to_vec();
         data.extend_from_slice(&[0x01, 0x02, 0x03]);
 
-        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
-            .await
-            .unwrap();
+        let consumed = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(consumed, 0);
     }
@@ -318,9 +364,16 @@ mod tests {
 
         let data = header.encode();
 
-        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
-            .await
-            .unwrap();
+        let consumed = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(consumed, data.len());
 
@@ -351,9 +404,16 @@ mod tests {
         let mut data = header.encode().to_vec();
         data.extend_from_slice(&header.encode());
 
-        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
-            .await
-            .unwrap();
+        let consumed = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(consumed, data.len());
 
@@ -384,9 +444,16 @@ mod tests {
         let mut data = header.encode().to_vec();
         data.extend_from_slice(&header.encode()[..4]);
 
-        let consumed = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx)
-            .await
-            .unwrap();
+        let consumed = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(consumed, 8);
 
@@ -506,6 +573,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let request = match request {
+            DoipEvent::Request(req) => req,
+            _ => panic!("Expected an UDS request"),
+        };
+
         assert_eq!(request.source_address, 0x0E00);
         assert_eq!(request.target_address, 0x1000);
         assert_eq!(request.data.len(), 4095);
@@ -551,7 +623,15 @@ mod tests {
 
         data[1] = 0x00;
 
-        let result = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx).await;
+        let result = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await;
 
         assert!(result.is_err());
 
@@ -567,7 +647,15 @@ mod tests {
 
         let data = DoipHeader::new(PayloadType::DiagnosticMessage, MAX_PAYLOAD_SIZE + 1).encode();
 
-        let result = process_tcp_data(&data, &mut server, &mut state, 0x1000, &uds_tx).await;
+        let result = process_tcp_data(
+            &data,
+            &mut server,
+            &mut state,
+            0x1000,
+            TEST_CONNECTION_ID,
+            &uds_tx,
+        )
+        .await;
 
         assert!(result.is_err());
 
@@ -617,6 +705,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(1), uds_rx.recv())
+            .await
+            .unwrap();
+
+        assert!(matches!(event, Some(DoipEvent::Disconnected { .. })));
 
         assert!(uds_rx.recv().await.is_none());
     }

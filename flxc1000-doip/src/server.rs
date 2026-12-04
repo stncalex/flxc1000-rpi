@@ -14,7 +14,7 @@
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
-use crate::connection::{self, UdsRequest};
+use crate::connection::{self, DoipEvent};
 use crate::header::{DoipHeader, PayloadType};
 use crate::message::VehicleAnnouncement;
 
@@ -55,8 +55,8 @@ impl DoipServer {
 
     /// Run the DoIP server. Returns a channel receiver for incoming UDS requests.
     /// Each UDS request contains a response channel to send the reply back.
-    pub async fn run(self) -> Result<mpsc::Receiver<UdsRequest>, Box<dyn std::error::Error>> {
-        let (uds_tx, uds_rx) = mpsc::channel::<UdsRequest>(32);
+    pub async fn run(self) -> Result<mpsc::Receiver<DoipEvent>, Box<dyn std::error::Error>> {
+        let (uds_tx, uds_rx) = mpsc::channel::<DoipEvent>(32);
 
         let config = self.config.clone();
         tokio::spawn(async move {
@@ -128,7 +128,7 @@ async fn run_udp_server(config: &DoipConfig) -> Result<(), Box<dyn std::error::E
 
 async fn run_tcp_server(
     config: &DoipConfig,
-    uds_tx: mpsc::Sender<UdsRequest>,
+    uds_tx: mpsc::Sender<DoipEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("0.0.0.0:13400").await?;
     tracing::info!("DoIP TCP server listening on 0.0.0.0:13400");

@@ -27,10 +27,12 @@ use ace_sim::clock::Instant as AceInstant;
 use ace_sim::io::{InboundFrame, NodeAddress};
 
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
+use flxc1000_doip::DoipEvent;
 
 const ECU_ADDRESS: u16 = 0x1000;
 const MAX_FRAME: usize = 4096;
 const MAX_OUTBOX: usize = 16;
+const DIAGNOSTIC_TICK_INTERVAL: Duration = Duration::from_millis(10);
 type DiagnosticConfig = ServerConfig<8, 32, 64, 8>;
 type DiagnosticServer<H, S> =
     UdsServer<MAX_FRAME, MAX_OUTBOX, 8, 32, 64, 8, 5_000, 50, 5_000, 10_000, 3, 16, 8, H, S>;
@@ -591,9 +593,45 @@ async fn main() {
     shared.boot_blink();
 
     let boot_time = std::time::Instant::now();
+    let mut diagnostic_tick = tokio::time::interval(DIAGNOSTIC_TICK_INTERVAL);
+
+    diagnostic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     tracing::info!("App ECU ready, waiting for diagnostic requests");
 
-    while let Some(req) = uds_rx.recv().await {
+    loop {
+        let req = tokio::select! {
+            event = uds_rx.recv() => {
+                match event {
+                    Some(DoipEvent::Request(req)) => req,
+
+                    Some(DoipEvent::Disconnected {connection_id}) => {
+                        tracing::debug!(
+                            connection_id,
+                            "Diagnostic connection disconnected"
+                        );
+
+                        continue;
+                    }
+
+                    None => break,
+                }
+            }
+            _= diagnostic_tick.tick() => {
+                let now = ace_now(&boot_time);
+
+                if let Err(error) = server.tick(now) {
+                    tracing::warn!(?error, "ACE diagnostic tick failed");
+                }
+
+                shared
+                    .session_type
+                    .store(server.session_type(), Ordering::Relaxed);
+
+                continue;
+            }
+        };
+
         tracing::debug!(
             src = format_args!("0x{:04X}", req.source_address),
             tgt = format_args!("0x{:04X}", req.target_address),
@@ -602,6 +640,11 @@ async fn main() {
         );
 
         let now = ace_now(&boot_time);
+
+        if let Err(error) = server.tick(now) {
+            tracing::warn!(?error, "ACE diagnostic tick failed");
+        }
+
         shared
             .session_type
             .store(server.session_type(), Ordering::Relaxed);
@@ -620,9 +663,6 @@ async fn main() {
                     );
                     if let Err(error) = server.handle(&frame, now) {
                         tracing::warn!(?error, "ACE failed to handle diagnostic request");
-                    }
-                    if let Err(error) = server.tick(now) {
-                        tracing::warn!(?error, "ACE diagnostic tick failed");
                     }
                     shared
                         .session_type
