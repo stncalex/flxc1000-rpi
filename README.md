@@ -84,6 +84,14 @@ rustup target add aarch64-unknown-linux-musl
 | **musl-cross toolchain** | Install `aarch64-linux-musl-gcc` (configure in `.cargo/config.toml`) | `cargo build --target aarch64-unknown-linux-musl --release` |
 | **Buildroot toolchain** | Run a Buildroot build first, then point `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER` at its GCC | `cargo build --target aarch64-unknown-linux-musl --release` |
 
+### RGB hardware compatibility
+
+The WS2812 RGB demonstrator is currently supported on the Raspberry Pi 4.
+
+The Raspberry Pi 3 Buildroot configuration uses a mainline Linux kernel that lacks the VideoCore mailbox character driver (vcio) required by rs_ws281x. As a result, RGB controller initialization fails on this configuration.
+
+This limitation applies to the current Buildroot configuration rather than the Raspberry Pi 3 hardware itself.
+
 ## Quick Start — Build & Test
 
 ### 1. Cross-compile the Rust binaries
@@ -349,7 +357,7 @@ When RoutineControl SelfTest (0x1001) is triggered in the extended diagnostic se
 1. The RGB LED mask is cleared.
 2. All 24 RGB LEDs light up progressively in green at 50 ms intervals.
 3. All LEDs remain illuminated for 500 ms.
-4. The LED mask is cleared and the normal RGB status animation resumes.
+4. The LED mask is cleared and the normal RGB status display resumes.
 
 Total nominal duration: ~1.7 s.
 
