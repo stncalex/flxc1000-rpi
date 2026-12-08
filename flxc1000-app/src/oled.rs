@@ -150,6 +150,32 @@ mod logic {
         format!("{}{dirty}", short(clean, available))
     }
 
+    pub(super) fn format_error(error: &str) -> String {
+        const WIDTH: usize = 17;
+
+        if let Some(cause) = error.strip_prefix("RGB: Failed to initialize RGB LEDs: ") {
+            return short(&format!("RGB: {cause}"), WIDTH);
+        }
+
+        if let Some(cause) = error.strip_prefix("RGB: Failed to render RGB LEDs: ") {
+            return short(&format!("RGB: {cause}"), WIDTH);
+        }
+
+        if let Some(cause) = error.strip_prefix("RGB: Failed to render boot blink: ") {
+            return short(&format!("RGB: {cause}"), WIDTH);
+        }
+
+        if let Some(cause) = error.strip_prefix("RGB: Failed to clear RGB LEDs: ") {
+            return short(&format!("RGB: {cause}"), WIDTH);
+        }
+
+        if error.starts_with("UDS response: ") {
+            return "UDS response fail".to_owned();
+        }
+
+        short(error, WIDTH)
+    }
+
     pub(super) fn short(value: &str, max: usize) -> String {
         value.chars().take(max).collect()
     }
@@ -158,7 +184,7 @@ mod logic {
 #[cfg(feature = "hw")]
 mod hardware {
     use super::logic::{
-        format_version, short, wait_for_event, OledState, OledWakeup, RetryBackoff,
+        format_error, format_version, wait_for_event, OledState, OledWakeup, RetryBackoff,
         OLED_RECOVERY_INTERVAL,
     };
     use super::OledEvent;
@@ -400,7 +426,7 @@ mod hardware {
             "FLXC1000".to_owned(),
             format_version(version),
             format!("Power {}", power),
-            format!("Err {}", short(err, 17)),
+            format!("Err {}", format_error(err)),
             format!("Eth {}", eth),
         ];
 
@@ -423,6 +449,7 @@ pub use hardware::spawn_status_task;
 
 #[cfg(test)]
 mod tests {
+    use super::logic::format_error;
     use super::logic::{format_version, OledState, RetryBackoff};
     use super::logic::{wait_for_event, OledWakeup};
     use super::OledEvent;
@@ -634,6 +661,42 @@ mod tests {
         backoff.reset();
 
         assert!(backoff.is_initial());
+    }
+
+    #[test]
+    fn rgb_initialization_error_preserves_cause() {
+        assert_eq!(
+            format_error("RGB: Failed to initialize RGB LEDs: Mailbox"),
+            "RGB: Mailbox"
+        );
+    }
+
+    #[test]
+    fn rgb_render_error_preserves_cause() {
+        assert_eq!(
+            format_error("RGB: Failed to render RGB LEDs: DmaError"),
+            "RGB: DmaError"
+        );
+    }
+
+    #[test]
+    fn uds_negative_response_remains_unchanged() {
+        assert_eq!(format_error("UDS SID 22 NRC 31"), "UDS SID 22 NRC 31");
+    }
+
+    #[test]
+    fn uds_response_failure_is_shortened() {
+        assert_eq!(
+            format_error("UDS response: channel closed"),
+            "UDS response fail"
+        );
+    }
+
+    #[test]
+    fn error_message_respects_display_width() {
+        let result = format_error("RGB: Failed to initialize RGB LEDs: VeryLongHardwareError");
+
+        assert!(result.chars().count() <= 17);
     }
 
     #[tokio::test]

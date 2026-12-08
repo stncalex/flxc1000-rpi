@@ -90,9 +90,7 @@ struct SharedState {
 
 impl SharedState {
     fn set_last_error(&self, msg: impl Into<String>) {
-        const MAX_ERROR_LENGTH: usize = 42;
-
-        let message: String = msg.into().chars().take(MAX_ERROR_LENGTH).collect();
+        let message: String = msg.into();
 
         // Store the error in the application's shared state.
         if let Ok(mut last_error) = self.last_error.lock() {
