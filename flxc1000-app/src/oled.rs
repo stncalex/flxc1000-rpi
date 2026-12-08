@@ -21,10 +21,48 @@ pub enum OledEvent {
 mod logic {
     use super::OledEvent;
     use std::time::Duration;
+    use tokio::sync::mpsc::Receiver;
+    use tokio::time::Instant;
 
     const INITIAL_RETRY_DELAY_SECS: u64 = 2;
 
     const MAX_RETRY_DELAY_SECS: u64 = 60;
+
+    pub(super) const OLED_RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
+
+    pub(super) enum OledWakeup {
+        Event(OledEvent),
+        Recovery,
+        Shutdown,
+    }
+
+    pub(super) async fn wait_for_event(
+        receiver: &mut Receiver<OledEvent>,
+        recovery_deadline: Instant,
+    ) -> OledWakeup {
+        if receiver.is_closed() {
+            return OledWakeup::Shutdown;
+        }
+
+        if Instant::now() >= recovery_deadline {
+            return OledWakeup::Recovery;
+        }
+
+        tokio::select! {
+            biased;
+
+            _ = tokio::time::sleep_until(recovery_deadline) => {
+                OledWakeup::Recovery
+            }
+
+            event = receiver.recv() => {
+                match event {
+                    Some(event) => OledWakeup::Event(event),
+                    None => OledWakeup::Shutdown,
+                }
+            }
+        }
+    }
 
     pub(super) struct RetryBackoff {
         delay_secs: u64,
@@ -119,7 +157,10 @@ mod logic {
 
 #[cfg(feature = "hw")]
 mod hardware {
-    use super::logic::{format_version, short, OledState, RetryBackoff};
+    use super::logic::{
+        format_version, short, wait_for_event, OledState, OledWakeup, RetryBackoff,
+        OLED_RECOVERY_INTERVAL,
+    };
     use super::OledEvent;
     use crate::SharedState;
     use embedded_graphics::{
@@ -132,7 +173,9 @@ mod hardware {
     use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
     use std::sync::{atomic::Ordering, Arc};
     use std::{fmt::Debug, thread, time::Duration};
+    use tokio::runtime::Handle;
     use tokio::sync::mpsc::Receiver;
+    use tokio::time::Instant;
 
     const OLED_ADDRESS: u8 = 0x3C;
 
@@ -140,13 +183,15 @@ mod hardware {
         shared: Arc<SharedState>,
         mut receiver: Receiver<OledEvent>,
     ) -> thread::JoinHandle<()> {
+        let runtime = Handle::current();
+
         thread::spawn(move || {
             log_i2c_diagnostics();
 
             let mut backoff = RetryBackoff::new();
 
             while !receiver.is_closed() {
-                match run(Arc::clone(&shared), &mut receiver, &mut backoff) {
+                match run(Arc::clone(&shared), &mut receiver, &mut backoff, &runtime) {
                     Ok(()) => break,
                     Err(e) => {
                         if receiver.is_closed() {
@@ -204,6 +249,7 @@ mod hardware {
         shared: Arc<SharedState>,
         receiver: &mut Receiver<OledEvent>,
         backoff: &mut RetryBackoff,
+        runtime: &Handle,
     ) -> Result<(), String> {
         let mut i2c = None;
         let mut last_error = String::new();
@@ -258,28 +304,60 @@ mod hardware {
 
         // Wait for events instead of redrawing every 500 ms.
 
-        while let Some(event) = receiver.blocking_recv() {
-            // Remember what the OLED was displaying.
-            let previous = state.clone();
+        let mut recovery_deadline = Instant::now() + OLED_RECOVERY_INTERVAL;
 
-            // Process the first event and all other queued events.
-            state.apply_event(event);
-
-            while let Ok(event) = receiver.try_recv() {
-                state.apply_event(event);
+        loop {
+            if receiver.is_closed() {
+                break;
             }
 
-            // Synchronize with the latest application state after processing queued events.
+            let previous = state.clone();
+
+            let wakeup = runtime.block_on(wait_for_event(receiver, recovery_deadline));
+
+            let recovery_required = match wakeup {
+                OledWakeup::Event(event) => {
+                    state.apply_event(event);
+                    false
+                }
+                OledWakeup::Recovery => true,
+                OledWakeup::Shutdown => break,
+            };
+
+            // Process a bounded batch of queued events.
+            for _ in 0..16 {
+                match receiver.try_recv() {
+                    Ok(event) => {
+                        state.apply_event(event);
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            // Synchronize with the latest application state.
             if let Ok(error) = shared.last_error.lock() {
                 state.last_error = error.clone();
             }
 
             state.ethernet_connected = shared.ethernet_connected.load(Ordering::Relaxed);
 
-            // Render only if the final display state changed.
-            if state != previous {
+            if receiver.is_closed() {
+                break;
+            }
+
+            // Recover from a possible silent controller reset.
+            if recovery_required {
+                display.init().map_err(fmt_err("reinit oled"))?;
+            }
+
+            // Redraw when the state changes or recovery is required.
+            if recovery_required || state != previous {
                 draw_status(&mut display, &state)?;
                 display.flush().map_err(fmt_err("flush oled"))?;
+            }
+
+            if recovery_required {
+                recovery_deadline = Instant::now() + OLED_RECOVERY_INTERVAL;
             }
         }
 
@@ -346,8 +424,10 @@ pub use hardware::spawn_status_task;
 #[cfg(test)]
 mod tests {
     use super::logic::{format_version, OledState, RetryBackoff};
+    use super::logic::{wait_for_event, OledWakeup};
     use super::OledEvent;
     use std::time::Duration;
+    use tokio::time::Instant;
 
     #[test]
     fn short_versions_fit_unchanged() {
@@ -554,5 +634,64 @@ mod tests {
         backoff.reset();
 
         assert!(backoff.is_initial());
+    }
+
+    #[tokio::test]
+    async fn idle_oled_triggers_recovery() {
+        let (_sender, mut receiver) = tokio::sync::mpsc::channel::<OledEvent>(16);
+
+        let deadline = Instant::now() + Duration::from_millis(10);
+
+        let result = wait_for_event(&mut receiver, deadline).await;
+
+        assert!(matches!(result, OledWakeup::Recovery));
+    }
+
+    #[tokio::test]
+    async fn oled_event_arrives_before_recovery() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<OledEvent>(16);
+
+        sender
+            .send(OledEvent::EthernetChanged(false))
+            .await
+            .unwrap();
+
+        let result = wait_for_event(&mut receiver, Instant::now() + Duration::from_secs(5)).await;
+
+        assert!(matches!(
+            result,
+            OledWakeup::Event(OledEvent::EthernetChanged(false))
+        ));
+    }
+
+    #[tokio::test]
+    async fn closed_channel_triggers_shutdown() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<OledEvent>(16);
+
+        drop(sender);
+
+        let result = wait_for_event(&mut receiver, Instant::now() + Duration::from_secs(5)).await;
+
+        assert!(matches!(result, OledWakeup::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn recovery_has_priority_over_queued_events() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<OledEvent>(16);
+
+        sender
+            .send(OledEvent::EthernetChanged(false))
+            .await
+            .unwrap();
+
+        let result = wait_for_event(&mut receiver, Instant::now()).await;
+
+        assert!(matches!(result, OledWakeup::Recovery));
+
+        // The queued event must remain available.
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(OledEvent::EthernetChanged(false))
+        ));
     }
 }
