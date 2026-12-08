@@ -301,6 +301,15 @@ struct BootHandler {
     transfer: Arc<Mutex<TransferState>>,
 }
 
+fn boot_handler(shared: &Arc<SharedState>) -> (BootHandler, Arc<Mutex<TransferState>>) {
+    let transfer = Arc::new(Mutex::new(TransferState::default()));
+    let handler = BootHandler {
+        shared: Arc::clone(shared),
+        transfer: Arc::clone(&transfer),
+    };
+    (handler, transfer)
+}
+
 impl ServerHandler for BootHandler {
     type Error = BuiltinNrc;
 
@@ -747,6 +756,21 @@ fn ace_now(boot: &std::time::Instant) -> AceInstant {
     AceInstant::from_micros(boot.elapsed().as_micros() as u64)
 }
 
+fn tick_diagnostics(server: &mut DiagnosticServer<BootHandler, BootSecurity>, now: AceInstant) {
+    if let Err(error) = server.tick(now) {
+        tracing::warn!(?error, "ACE diagnostic tick failed");
+    }
+
+    // No periodic services or deferred operations are enabled in boot. A tick frame
+    // has no request channel and must not be assigned to the next matching address.
+    let mut outbox = Default::default();
+    match server.drain_outbox(&mut outbox) {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(count, "Discarding unbound ACE tick responses"),
+        Err(error) => tracing::warn!(?error, "Failed to drain ACE tick responses"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -786,12 +810,7 @@ async fn main() {
 
     rgb::spawn_update_task(Arc::clone(&shared));
 
-    let transfer = Arc::new(Mutex::new(TransferState::default()));
-
-    let handler = BootHandler {
-        shared: Arc::clone(&shared),
-        transfer: Arc::new(Mutex::new(TransferState::default())),
-    };
+    let (handler, transfer) = boot_handler(&shared);
 
     let mut server = DiagnosticServer::new(
         boot_server_config(),
@@ -832,9 +851,7 @@ async fn main() {
                 let now = ace_now(&boot_time);
                 let previous_session = server.session_type();
 
-                if let Err(error) = server.tick(now) {
-                    tracing::warn!(?error, "ACE diagnostic tick failed");
-                }
+                tick_diagnostics(&mut server, now);
 
                 handle_session_transition(
                     previous_session,
@@ -862,9 +879,7 @@ async fn main() {
         let now = ace_now(&boot_time);
         let previous_session = server.session_type();
 
-        if let Err(error) = server.tick(now) {
-            tracing::warn!(?error, "ACE diagnostic tick failed");
-        }
+        tick_diagnostics(&mut server, now);
 
         handle_session_transition(previous_session, server.session_type(), &transfer, &shared);
 
@@ -909,13 +924,15 @@ async fn main() {
             tracing::warn!(?error, "ACE failed to drain diagnostic responses");
         }
 
-        let response: Vec<u8> = outbox
+        let mut responses = outbox
             .into_iter()
-            .find(|(dst, _)| dst == &src)
-            .map(|(_, data)| data.to_vec())
-            .unwrap_or_default();
+            .filter(|(dst, _)| dst == &src)
+            .map(|(_, data)| data)
+            .peekable();
 
-        if req.data.first() == Some(&0x34) && response.first() == Some(&0x74) {
+        if req.data.first() == Some(&0x34)
+            && responses.peek().and_then(|data| data.first()) == Some(&0x74)
+        {
             let mut transfer = transfer.lock().unwrap();
 
             if transfer.transfer_file.is_some() {
@@ -925,11 +942,14 @@ async fn main() {
             }
         }
 
-        tracing::debug!(data = format_args!("{:02X?}", &response), "UDS response");
-
-        if let Err(e) = req.response_tx.send(response).await {
-            tracing::error!("Failed to send UDS response: {}", e);
+        for response in responses {
+            tracing::debug!(data = format_args!("{:02X?}", &response), "UDS response");
+            if let Err(error) = req.response_tx.send(response.to_vec()).await {
+                tracing::warn!(?error, "Failed to send UDS response");
+                break;
+            }
         }
+        drop(req.response_tx);
 
         // Check for pending reset AFTER response is sent
         let reset = shared.pending_reset.swap(RESET_NONE, Ordering::SeqCst);
@@ -982,6 +1002,54 @@ mod test {
         assert_eq!(transfer.received_size, 0);
         assert!(transfer.last_block_sequence.is_none());
         assert!(transfer.owner_connection_id.is_none());
+    }
+
+    #[test]
+    fn production_handler_observes_loop_transfer_cleanup() {
+        for disconnect in [true, false] {
+            let (shared, fixture) = active_transfer_fixture();
+            let (mut handler, transfer) = boot_handler(&shared);
+            *handler.transfer.lock().unwrap() = std::mem::take(&mut *fixture.lock().unwrap());
+
+            assert!(transfer_owned_by_other(TEST_OTHER_CONNECTION, &transfer));
+            handle_disconnect(TEST_OTHER_CONNECTION, &transfer, &shared);
+            // A duplicate block acknowledges without writing to the fixture file.
+            assert_eq!(handler.transfer_data(1, &[0xAA], &mut []), Ok(0));
+
+            if disconnect {
+                handle_disconnect(TEST_TRANSFER_OWNER, &transfer, &shared);
+            } else {
+                handle_session_transition(0x02, 0x01, &transfer, &shared);
+            }
+            assert_transfer_reset(&transfer);
+            assert_eq!(
+                handler.transfer_data(1, &[0xAA], &mut []),
+                Err(BuiltinNrc::RequestSequenceError)
+            );
+            assert!(!shared.update_active.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn production_tick_expires_shared_transfer_and_leaves_no_unbound_frames() {
+        let (shared, fixture) = active_transfer_fixture();
+        let (handler, transfer) = boot_handler(&shared);
+        *handler.transfer.lock().unwrap() = std::mem::take(&mut *fixture.lock().unwrap());
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let mut server =
+            DiagnosticServer::new(boot_server_config(), handler, BootSecurity, ecu.clone());
+        let session = InboundFrame::new(NodeAddress(0x0E80), ecu, &[0x10, 0x02]);
+        server.handle(&session, AceInstant::ZERO).unwrap();
+        let previous_session = server.session_type();
+        assert_eq!(previous_session, 0x02);
+
+        // Leave the response unbound to exercise the tick's outbox isolation.
+        tick_diagnostics(&mut server, AceInstant::from_micros(5_001_000));
+        assert_eq!(server.session_type(), 0x01);
+        handle_session_transition(previous_session, server.session_type(), &transfer, &shared);
+        assert_transfer_reset(&transfer);
+        assert!(!shared.update_active.load(Ordering::Relaxed));
+        assert_eq!(server.drain_outbox(&mut Default::default()).unwrap(), 0);
     }
 
     #[test]

@@ -64,14 +64,60 @@ pub async fn handle_connection(
     let mut buf = vec![0u8; DoipHeader::SIZE + MAX_PAYLOAD_SIZE as usize];
     let mut receive_buffer: Vec<u8> = Vec::new();
     let mut last_activity = Instant::now();
+    let mut pending = None;
 
     loop {
+        if pending.is_none() && !receive_buffer.is_empty() {
+            match process_tcp_data(
+                &receive_buffer,
+                &mut stream,
+                &mut state,
+                ecu_address,
+                connection_id,
+                &uds_tx,
+                &mut pending,
+            )
+            .await
+            {
+                Ok(consumed) => {
+                    receive_buffer.drain(..consumed);
+                }
+                Err(e) => {
+                    tracing::error!(?peer, "Error processing data: {}", e);
+                    break;
+                }
+            }
+        }
         let timeout = tokio::time::sleep_until(last_activity + INACTIVITY_TIMEOUT);
 
         tokio::select! {
             _ = timeout => {
                 tracing::info!(?peer, "Inactivity timeout, closing connection");
                 break;
+            }
+            response = async { pending.as_mut().unwrap().receiver.recv().await }, if pending.is_some() => {
+                let exchange = pending.as_ref().unwrap();
+                match response {
+                    Some(data) if !data.is_empty() => {
+                        let intermediate = exchange.is_pending(&data);
+                        let msg = DiagnosticMessage {
+                            source_address: ecu_address,
+                            target_address: exchange.tester_address,
+                            user_data: data,
+                        };
+                        match tokio::time::timeout_at(last_activity + INACTIVITY_TIMEOUT, stream.write_all(&msg.encode())).await {
+                            Ok(Ok(())) => last_activity = Instant::now(),
+                            _ => break,
+                        }
+                        if !intermediate {
+                            pending = None;
+                        } else {
+                            pending.as_mut().unwrap().sent_pending = true;
+                        }
+                    }
+                    _ if exchange.sent_pending => break,
+                    _ => pending = None,
+                }
             }
             result = stream.read(&mut buf) => {
                 match result {
@@ -83,22 +129,11 @@ pub async fn handle_connection(
                         last_activity = Instant::now();
 
                         receive_buffer.extend_from_slice(&buf[..n]);
-
-                        match process_tcp_data(
-                            &receive_buffer,
-                            &mut stream,
-                            &mut state,
-                            ecu_address,
-                            connection_id,
-                            &uds_tx,
-                        ).await {
-                            Ok(consumed) => {
-                                receive_buffer.drain(..consumed);
-                            }
-                            Err(e) => {
-                                tracing::error!(?peer, "Error processing data: {}", e);
-                                break;
-                            }
+                        // Buffer pipelined input without dispatching a second request or
+                        // changing routing activation during the current exchange.
+                        if pending.is_some() && receive_buffer.len() > buf.len() {
+                            tracing::warn!(?peer, "Too much pipelined input during diagnostic exchange");
+                            break;
                         }
                     }
                     Err(e) => {
@@ -110,6 +145,8 @@ pub async fn handle_connection(
         }
     }
 
+    drop(pending);
+    drop(stream);
     if let Err(error) = uds_tx.send(DoipEvent::Disconnected { connection_id }).await {
         tracing::debug!(
             connection_id,
@@ -126,6 +163,7 @@ async fn process_tcp_data(
     ecu_address: u16,
     connection_id: u64,
     uds_tx: &mpsc::Sender<DoipEvent>,
+    pending: &mut Option<DiagnosticExchange>,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut offset = 0;
 
@@ -157,7 +195,7 @@ async fn process_tcp_data(
                 handle_routing_activation(payload, stream, state, ecu_address).await?;
             }
             Some(PayloadType::DiagnosticMessage) => {
-                handle_diagnostic_message(
+                *pending = handle_diagnostic_message(
                     payload,
                     stream,
                     state,
@@ -183,6 +221,9 @@ async fn process_tcp_data(
         }
 
         offset += total_len;
+        if pending.is_some() {
+            break;
+        }
     }
 
     Ok(offset)
@@ -221,6 +262,19 @@ async fn handle_routing_activation(
     Ok(())
 }
 
+struct DiagnosticExchange {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    tester_address: u16,
+    request_sid: Option<u8>,
+    sent_pending: bool,
+}
+
+impl DiagnosticExchange {
+    fn is_pending(&self, data: &[u8]) -> bool {
+        matches!(data, [0x7F, sid, 0x78] if Some(*sid) == self.request_sid)
+    }
+}
+
 async fn handle_diagnostic_message(
     payload: &[u8],
     stream: &mut TcpStream,
@@ -228,12 +282,12 @@ async fn handle_diagnostic_message(
     ecu_address: u16,
     connection_id: u64,
     uds_tx: &mpsc::Sender<DoipEvent>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<DiagnosticExchange>, Box<dyn std::error::Error>> {
     let tester_address = match state {
         ConnectionState::Active { tester_address } => *tester_address,
         ConnectionState::AwaitingActivation => {
             tracing::warn!("Diagnostic message received before routing activation");
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -247,7 +301,7 @@ async fn handle_diagnostic_message(
             nack_code: diag_nack_code::UNKNOWN_TARGET_ADDRESS,
         };
         stream.write_all(&nack.encode()).await?;
-        return Ok(());
+        return Ok(None);
     }
 
     // Send positive ack
@@ -259,7 +313,8 @@ async fn handle_diagnostic_message(
     stream.write_all(&ack.encode()).await?;
 
     // Forward UDS request and await response
-    let (resp_tx, mut resp_rx) = mpsc::channel::<Vec<u8>>(1);
+    let (resp_tx, resp_rx) = mpsc::channel::<Vec<u8>>(1);
+    let request_sid = msg.user_data.first().copied();
     let uds_req = UdsRequest {
         connection_id,
         source_address: msg.source_address,
@@ -273,18 +328,12 @@ async fn handle_diagnostic_message(
         .await
         .map_err(|_| "UDS handler closed")?;
 
-    // Wait for UDS response
-    if let Some(response_data) = resp_rx.recv().await {
-        if !response_data.is_empty() {
-            let resp_msg = DiagnosticMessage {
-                source_address: ecu_address,
-                target_address: tester_address,
-                user_data: response_data,
-            };
-            stream.write_all(&resp_msg.encode()).await?;
-        }
-    }
-    Ok(())
+    Ok(Some(DiagnosticExchange {
+        receiver: resp_rx,
+        tester_address,
+        request_sid,
+        sent_pending: false,
+    }))
 }
 
 #[cfg(test)]
@@ -304,6 +353,150 @@ mod tests {
         (client, server)
     }
 
+    async fn assert_wire(client: &mut TcpStream, expected: &[u8]) {
+        let mut bytes = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    async fn activate(client: &mut TcpStream) {
+        let mut frame = DoipHeader::new(PayloadType::RoutingActivationRequest, 7)
+            .encode()
+            .to_vec();
+        frame.extend_from_slice(&[0x0E, 0x00, 0, 0, 0, 0, 0]);
+        client.write_all(&frame).await.unwrap();
+        assert_wire(
+            client,
+            &RoutingActivationResponse {
+                tester_address: 0x0E00,
+                entity_address: 0x1000,
+                response_code: routing_response_code::SUCCESS,
+                reserved: 0,
+            }
+            .encode(),
+        )
+        .await;
+    }
+
+    async fn request_exit(
+        client: &mut TcpStream,
+        events: &mut mpsc::Receiver<DoipEvent>,
+    ) -> UdsRequest {
+        client
+            .write_all(
+                &DiagnosticMessage {
+                    source_address: 0x0E00,
+                    target_address: 0x1000,
+                    user_data: vec![0x37],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        assert_wire(
+            client,
+            &DiagnosticMessageAck {
+                source_address: 0x1000,
+                target_address: 0x0E00,
+                ack_code: 0,
+            }
+            .encode(),
+        )
+        .await;
+        match tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+        {
+            Some(DoipEvent::Request(request)) => request,
+            _ => panic!("expected a diagnostic request"),
+        }
+    }
+
+    async fn send_and_expect(client: &mut TcpStream, request: &UdsRequest, data: &[u8]) {
+        request.response_tx.send(data.to_vec()).await.unwrap();
+        assert_wire(
+            client,
+            &DiagnosticMessage {
+                source_address: 0x1000,
+                target_address: 0x0E00,
+                user_data: data.to_vec(),
+            }
+            .encode(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn forwards_pending_and_terminal_responses_with_one_ack_per_request() {
+        let (mut client, server) = tcp_pair().await;
+        let (tx, mut events) = mpsc::channel(4);
+        let task = tokio::spawn(handle_connection(server, 0x1000, tx));
+        activate(&mut client).await;
+
+        let first = request_exit(&mut client, &mut events).await;
+        send_and_expect(&mut client, &first, &[0x7F, 0x37, 0x78]).await;
+        let alive = DoipHeader::new(PayloadType::AliveCheckRequest, 0).encode();
+        client.write_all(&alive[..4]).await.unwrap();
+        send_and_expect(&mut client, &first, &[0x7F, 0x37, 0x78]).await;
+        client.write_all(&alive[4..]).await.unwrap();
+        send_and_expect(&mut client, &first, &[0x77]).await;
+        assert_wire(
+            &mut client,
+            &AliveCheckResponse {
+                source_address: 0x1000,
+            }
+            .encode(),
+        )
+        .await;
+
+        let second = request_exit(&mut client, &mut events).await;
+        assert_eq!(first.connection_id, second.connection_id);
+        assert!(first.response_tx.is_closed());
+        send_and_expect(&mut client, &second, &[0x7F, 0x37, 0x78]).await;
+        send_and_expect(&mut client, &second, &[0x7F, 0x37, 0x72]).await;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_closes_pending_exchange_even_if_producer_is_alive() {
+        let (mut client, server) = tcp_pair().await;
+        let (tx, mut events) = mpsc::channel(4);
+        let task = tokio::spawn(handle_connection(server, 0x1000, tx.clone()));
+        activate(&mut client).await;
+        let original = request_exit(&mut client, &mut events).await;
+        send_and_expect(&mut client, &original, &[0x7F, 0x37, 0x78]).await;
+        drop(client);
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap(),
+            Some(DoipEvent::Disconnected { connection_id }) if connection_id == original.connection_id
+        ));
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (mut replacement, server) = tcp_pair().await;
+        let task = tokio::spawn(handle_connection(server, 0x1000, tx));
+        activate(&mut replacement).await;
+        let next = request_exit(&mut replacement, &mut events).await;
+        assert_ne!(original.connection_id, next.connection_id);
+        assert!(original.response_tx.send(vec![0x77]).await.is_err());
+        send_and_expect(&mut replacement, &next, &[0x7F, 0x37, 0x72]).await;
+        drop(replacement);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn incomplete_header_is_not_consumed() {
         let (_client, mut server) = tcp_pair().await;
@@ -320,6 +513,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await
         .unwrap();
@@ -346,6 +540,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await
         .unwrap();
@@ -371,6 +566,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await
         .unwrap();
@@ -411,6 +607,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await
         .unwrap();
@@ -451,6 +648,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await
         .unwrap();
@@ -630,6 +828,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await;
 
@@ -654,6 +853,7 @@ mod tests {
             0x1000,
             TEST_CONNECTION_ID,
             &uds_tx,
+            &mut None,
         )
         .await;
 
