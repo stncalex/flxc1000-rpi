@@ -27,6 +27,8 @@ use ace_server::server::UdsServer;
 use ace_sim::clock::{Duration as AceDuration, Instant as AceInstant};
 use ace_sim::io::{InboundFrame, NodeAddress};
 
+use flxc1000_boot_state::{AppSlot, BootState, BOOT_STATE_PATH};
+
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
 use flxc1000_doip::DoipEvent;
 
@@ -42,161 +44,28 @@ const RESET_NONE: u8 = 0;
 const RESET_HARD: u8 = 1;
 const RESET_SOFT: u8 = 3;
 
-const APP_V1_BINARY: &str = "/app/flxc1000-app-v1";
-const APP_V2_BINARY: &str = "/app/flxc1000-app-v2";
-const BOOT_STATE_PATH: &str = "/data/boot_state";
-
 const APP_V1_DOWNLOAD: &str = "/app/flxc1000-app-v1.download";
 const APP_V2_DOWNLOAD: &str = "/app/flxc1000-app-v2.download";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppSlot {
-    V1,
-    V2,
-}
-
-impl AppSlot {
-    fn binary_path(self) -> &'static str {
-        match self {
-            AppSlot::V1 => APP_V1_BINARY,
-            AppSlot::V2 => APP_V2_BINARY,
-        }
-    }
-
-    fn download_path(self) -> &'static str {
-        match self {
-            AppSlot::V1 => APP_V1_DOWNLOAD,
-            AppSlot::V2 => APP_V2_DOWNLOAD,
-        }
-    }
-
-    fn other(self) -> Self {
-        match self {
-            AppSlot::V1 => AppSlot::V2,
-            AppSlot::V2 => AppSlot::V1,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            AppSlot::V1 => "V1",
-            AppSlot::V2 => "V2",
-        }
-    }
-}
-
-#[derive(Debug)]
-struct BootState {
-    active: AppSlot,
-    candidate: Option<AppSlot>,
-}
-
-impl BootState {
-    fn initial() -> Self {
-        Self {
-            active: AppSlot::V1,
-            candidate: None,
-        }
-    }
-
-    fn parse(contents: &str) -> Self {
-        let mut state = Self::initial();
-
-        for line in contents.lines() {
-            if let Some(value) = line.strip_prefix("active=") {
-                state.active = match value {
-                    "V1" => AppSlot::V1,
-                    "V2" => AppSlot::V2,
-                    _ => state.active,
-                };
-            } else if let Some(value) = line.strip_prefix("candidate=") {
-                state.candidate = match value {
-                    "V1" => Some(AppSlot::V1),
-                    "V2" => Some(AppSlot::V2),
-                    _ => None,
-                };
-            }
-        }
-        state
-    }
-
-    fn to_text(&self) -> String {
-        let candidate = match self.candidate {
-            Some(slot) => slot.as_str(),
-            None => "none",
-        };
-
-        format!(
-            "active={}\ncandidate={}\nmode=application\n",
-            self.active.as_str(),
-            candidate
-        )
+fn staged_download_path(slot: AppSlot) -> &'static str {
+    match slot {
+        AppSlot::V1 => APP_V1_DOWNLOAD,
+        AppSlot::V2 => APP_V2_DOWNLOAD,
     }
 }
 
 fn parse_boot_state_for_update(contents: &str) -> Result<BootState, BuiltinNrc> {
-    let mut active = None;
-    let mut candidate = None;
-    let mut mode_found = false;
+    let state = BootState::parse(contents).map_err(|_| BuiltinNrc::GeneralProgrammingFailure)?;
 
-    for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("active=") {
-            // Reject duplicate or invalid active entries.
-            if active.is_some() {
-                return Err(BuiltinNrc::GeneralProgrammingFailure);
-            }
-
-            active = Some(match value {
-                "V1" => AppSlot::V1,
-                "V2" => AppSlot::V2,
-                _ => return Err(BuiltinNrc::GeneralProgrammingFailure),
-            });
-        } else if let Some(value) = line.strip_prefix("candidate=") {
-            // Reject duplicate candidate entries.
-            if candidate.is_some() {
-                return Err(BuiltinNrc::GeneralProgrammingFailure);
-            }
-
-            candidate = Some(match value {
-                "V1" => Some(AppSlot::V1),
-                "V2" => Some(AppSlot::V2),
-                "none" => None,
-                _ => return Err(BuiltinNrc::GeneralProgrammingFailure),
-            });
-        } else if let Some(value) = line.strip_prefix("mode=") {
-            if mode_found || value != "application" {
-                return Err(BuiltinNrc::GeneralProgrammingFailure);
-            }
-
-            mode_found = true;
-        }
-    }
-
-    let active = active.ok_or(BuiltinNrc::GeneralProgrammingFailure)?;
-    let candidate = candidate.ok_or(BuiltinNrc::GeneralProgrammingFailure)?;
-
-    if !mode_found || candidate == Some(active) {
+    if state.bootloader_requested {
         return Err(BuiltinNrc::GeneralProgrammingFailure);
     }
 
-    Ok(BootState { active, candidate })
+    Ok(state)
 }
 
 fn write_boot_state_to_path(state: &BootState, path: &std::path::Path) -> std::io::Result<()> {
-    let temporary_path = path.with_extension("tmp");
-
-    let mut file = File::create(&temporary_path)?;
-    file.write_all(state.to_text().as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&temporary_path, path)?;
-
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-
-    Ok(())
+    state.write_to_path(path)
 }
 
 fn write_boot_state_atomically(state: &BootState) -> std::io::Result<()> {
@@ -236,17 +105,17 @@ fn create_staged_download(path: &std::path::Path) -> std::io::Result<File> {
 }
 
 fn clear_candidate(state: &mut BootState, path: &std::path::Path) -> std::io::Result<()> {
-    let updated = BootState {
-        active: state.active,
-        candidate: None,
-    };
+    let mut updated = state.clone();
+
+    updated.candidate = None;
 
     write_boot_state_to_path(&updated, path)?;
 
-    state.candidate = None;
+    *state = updated;
 
     Ok(())
 }
+
 #[derive(Debug, PartialEq, Eq)]
 enum BlockAction {
     Write,
@@ -428,7 +297,7 @@ impl ServerHandler for BootHandler {
         let target_slot = boot_state.active.other();
 
         // Write to the temporary download file
-        let target_path = target_slot.download_path();
+        let target_path = staged_download_path(target_slot);
 
         let mut boot_state = boot_state;
 
@@ -591,7 +460,7 @@ impl ServerHandler for BootHandler {
         // 4. Retrieve the inactive application slot.
         let target_slot = target_slot.ok_or(BuiltinNrc::RequestSequenceError)?;
 
-        let download_path = target_slot.download_path();
+        let download_path = staged_download_path(target_slot);
         let target_path = target_slot.binary_path();
 
         // 5. Make the staged application executable.
@@ -1137,16 +1006,22 @@ mod test {
 
     #[test]
     fn test_download_paths_are_separated() {
-        assert_ne!(AppSlot::V1.download_path(), AppSlot::V1.binary_path());
+        assert_ne!(staged_download_path(AppSlot::V1), AppSlot::V1.binary_path());
 
-        assert_ne!(AppSlot::V2.download_path(), AppSlot::V2.binary_path());
+        assert_ne!(staged_download_path(AppSlot::V2), AppSlot::V2.binary_path());
     }
 
     #[test]
     fn test_v1_v2_download_paths() {
-        assert_eq!(AppSlot::V1.download_path(), "/app/flxc1000-app-v1.download");
+        assert_eq!(
+            staged_download_path(AppSlot::V1),
+            "/app/flxc1000-app-v1.download"
+        );
 
-        assert_eq!(AppSlot::V2.download_path(), "/app/flxc1000-app-v2.download");
+        assert_eq!(
+            staged_download_path(AppSlot::V2),
+            "/app/flxc1000-app-v2.download"
+        );
     }
 
     #[test]
@@ -1214,8 +1089,11 @@ mod test {
 
         // Start with V1 active and V2 selected as candidate
         let mut state = BootState {
-            active: AppSlot::V1,
-            candidate: Some(AppSlot::V2),
+            active: AppSlot::V2,
+            candidate: Some(AppSlot::V1),
+            bootloader_requested: false,
+            last_update: flxc1000_boot_state::UpdateStatus::Rollback,
+            rollback_reason: flxc1000_boot_state::RollbackReason::StartupFailed,
         };
 
         write_boot_state_to_path(&state, &state_path).unwrap();
@@ -1223,15 +1101,25 @@ mod test {
         // Simulate RequestDownload preparing for another V2 update
         clear_candidate(&mut state, &state_path).unwrap();
 
-        // Simulate an expected interruption
-        drop(state);
-
         // Read the persisted state as fresh process would.
         let contents = fs::read_to_string(&state_path).unwrap();
-        let restored = BootState::parse(&contents);
+        let restored = BootState::parse(&contents).unwrap();
 
-        assert_eq!(restored.active, AppSlot::V1);
+        assert_eq!(restored.active, AppSlot::V2);
         assert_eq!(restored.candidate, None);
+
+        assert_eq!(
+            restored.last_update,
+            flxc1000_boot_state::UpdateStatus::Rollback
+        );
+
+        assert_eq!(
+            restored.rollback_reason,
+            flxc1000_boot_state::RollbackReason::StartupFailed
+        );
+
+        assert!(!restored.bootloader_requested);
+        assert_eq!(state, restored);
 
         fs::remove_dir_all(test_dir).unwrap();
     }
@@ -1763,5 +1651,67 @@ mod test {
         assert_eq!(shared.session_type.load(Ordering::Relaxed), 0x01);
 
         assert_eq!(tick_count, 6);
+    }
+
+    #[test]
+    fn test_update_parser_preserves_diagnostics() {
+        let contents = "active=V2\ncandidate=V1\nmode=application\nlast_update=rollback\nrollback_reason=startup_failed\n";
+
+        let state = parse_boot_state_for_update(contents).unwrap();
+
+        assert_eq!(state.active, AppSlot::V2);
+        assert_eq!(state.candidate, Some(AppSlot::V1));
+
+        assert_eq!(
+            state.last_update,
+            flxc1000_boot_state::UpdateStatus::Rollback
+        );
+
+        assert_eq!(
+            state.rollback_reason,
+            flxc1000_boot_state::RollbackReason::StartupFailed
+        );
+    }
+
+    #[test]
+    fn test_update_parser_rejects_pending_bootloader_request() {
+        let contents = "active=V1\ncandidate=none\nmode=bootloader\n";
+
+        assert!(matches!(
+            parse_boot_state_for_update(contents),
+            Err(BuiltinNrc::GeneralProgrammingFailure)
+        ));
+    }
+
+    #[test]
+    fn test_update_parser_rejects_invalid_diagnostics() {
+        for contents in [
+            "active=V1\ncandidate=none\nmode=application\nlast_update=invalid\n",
+            "active=V1\ncandidate=none\nmode=application\nrollback_reason=invalid\n",
+        ] {
+            assert!(matches!(
+                parse_boot_state_for_update(contents),
+                Err(BuiltinNrc::GeneralProgrammingFailure)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_clear_candidate_preserves_state_on_write_failure() {
+        let mut state = BootState {
+            active: AppSlot::V2,
+            candidate: Some(AppSlot::V1),
+            bootloader_requested: false,
+            last_update: flxc1000_boot_state::UpdateStatus::Rollback,
+            rollback_reason: flxc1000_boot_state::RollbackReason::MissingBinary,
+        };
+
+        let original = state.clone();
+
+        let path = std::path::Path::new("/dev/null/boot_state");
+
+        assert!(clear_candidate(&mut state, path).is_err());
+
+        assert_eq!(state, original);
     }
 }

@@ -81,6 +81,8 @@ cat > "${ROOTPATH}/data/boot_state" <<EOF
 active=V1
 candidate=none
 mode=application
+last_update=unknown
+rollback_reason=none
 EOF
 
 echo "==> Staged initial A/B boot_state into data partition"

@@ -14,211 +14,27 @@
 // This binary is Linux-only (PID 1 init for RPi4 initramfs).
 // It will not compile on macOS — cross-compile with:
 //   cargo zigbuild --target aarch64-unknown-linux-musl --release -p flxc1000-init
-const APP_V1_BINARY: &str = "/app/flxc1000-app-v1";
-const APP_V2_BINARY: &str = "/app/flxc1000-app-v2";
-
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppSlot {
-    V1,
-    V2,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum UpdateStatus {
-    Unknown,
-    Success,
-    Rollback,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RollbackReason {
-    None,
-    MissingBinary,
-    StartupFailed,
-}
-
-#[derive(Debug)]
-struct BootState {
-    active: AppSlot,
-    candidate: Option<AppSlot>,
-    bootloader_requested: bool,
-    last_update: UpdateStatus,
-    rollback_reason: RollbackReason,
-}
-
-impl AppSlot {
-    fn binary_path(self) -> &'static str {
-        match self {
-            AppSlot::V1 => APP_V1_BINARY,
-            AppSlot::V2 => APP_V2_BINARY,
-        }
-    }
-
-    fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "V1" => Some(AppSlot::V1),
-            "V2" => Some(AppSlot::V2),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            AppSlot::V1 => "V1",
-            AppSlot::V2 => "V2",
-        }
-    }
-}
-
-impl BootState {
-    fn initial() -> Self {
-        Self {
-            active: AppSlot::V1,
-            candidate: None,
-            bootloader_requested: false,
-            last_update: UpdateStatus::Unknown,
-            rollback_reason: RollbackReason::None,
-        }
-    }
-
-    fn parse(contents: &str) -> Self {
-        let mut state = Self::initial();
-
-        for line in contents.lines() {
-            if let Some(value) = line.strip_prefix("active=") {
-                if let Some(slot) = AppSlot::from_str(value) {
-                    state.active = slot;
-                }
-            } else if let Some(value) = line.strip_prefix("candidate=") {
-                state.candidate = match value {
-                    "none" => None,
-                    other => AppSlot::from_str(other),
-                };
-            } else if let Some(value) = line.strip_prefix("mode=") {
-                state.bootloader_requested = value == "bootloader";
-            } else if let Some(value) = line.strip_prefix("last_update=") {
-                state.last_update = match value {
-                    "success" => UpdateStatus::Success,
-                    "rollback" => UpdateStatus::Rollback,
-                    _ => UpdateStatus::Unknown,
-                };
-            } else if let Some(value) = line.strip_prefix("rollback_reason=") {
-                state.rollback_reason = match value {
-                    "none" => RollbackReason::None,
-                    "missing_binary" => RollbackReason::MissingBinary,
-                    "startup_failed" => RollbackReason::StartupFailed,
-                    _ => RollbackReason::None,
-                };
-            }
-        }
-
-        state
-    }
-
-    fn to_text(&self) -> String {
-        let candidate = match self.candidate {
-            Some(slot) => slot.as_str(),
-            None => "none",
-        };
-
-        let mode = if self.bootloader_requested {
-            "bootloader"
-        } else {
-            "application"
-        };
-
-        let last_update = match self.last_update {
-            UpdateStatus::Unknown => "unknown",
-            UpdateStatus::Success => "success",
-            UpdateStatus::Rollback => "rollback",
-        };
-
-        let rollback_reason = match self.rollback_reason {
-            RollbackReason::None => "none",
-            RollbackReason::MissingBinary => "missing_binary",
-            RollbackReason::StartupFailed => "startup_failed",
-        };
-
-        format!(
-            "active={}\ncandidate={}\nmode={}\nlast_update={}\nrollback_reason={}\n",
-            self.active.as_str(),
-            candidate,
-            mode,
-            last_update,
-            rollback_reason
-        )
-    }
-}
+use flxc1000_boot_state::{
+    set_boot_mode, write_atomically, AppSlot, BootState, RollbackReason, UpdateStatus,
+    BOOT_STATE_PATH,
+};
 
 fn consume_bootloader_request(contents: &str) -> std::io::Result<Option<String>> {
-    use std::io::{Error, ErrorKind};
+    let state = BootState::parse(contents)?;
 
-    let invalid = |message| Error::new(ErrorKind::InvalidData, message);
-
-    let mut active = None;
-    let mut candidate = None;
-    let mut mode = None;
-
-    let mut offset = 0;
-    for raw_line in contents.split_inclusive('\n') {
-        let line = raw_line.lines().next().unwrap_or_default();
-        if let Some(value) = line.strip_prefix("active=") {
-            if active.is_some() || AppSlot::from_str(value).is_none() {
-                return Err(invalid("invalid or duplicate active slot"));
-            }
-            active = Some(value);
-        } else if let Some(value) = line.strip_prefix("candidate=") {
-            if candidate.is_some() || (value != "none" && AppSlot::from_str(value).is_none()) {
-                return Err(invalid("invalid or duplicate candidate slot"));
-            }
-            candidate = Some(value);
-        } else if let Some(value) = line.strip_prefix("mode=") {
-            if mode.is_some() || !matches!(value, "application" | "bootloader") {
-                return Err(invalid("invalid or duplicate boot mode"));
-            }
-            mode = Some((value, offset + "mode=".len()));
-        }
-        offset += raw_line.len();
-    }
-
-    let active = active.ok_or_else(|| invalid("missing active slot"))?;
-    let candidate = candidate.ok_or_else(|| invalid("missing candidate slot"))?;
-    let (mode, mode_offset) = mode.ok_or_else(|| invalid("missing boot mode"))?;
-
-    if candidate == active {
-        return Err(invalid("candidate matches active slot"));
-    }
-
-    if mode == "application" {
+    if !state.bootloader_requested {
         return Ok(None);
     }
 
-    let mut updated = contents.to_owned();
-    updated.replace_range(mode_offset..mode_offset + mode.len(), "application");
-    Ok(Some(updated))
+    Ok(Some(set_boot_mode(contents, false)?))
 }
 
 #[cfg(target_os = "linux")]
 fn persist_consumed_request(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    use std::fs::{self, File};
-    use std::io::Write;
-    let temporary_path = path.with_extension("handoff.tmp");
-
-    let mut file = File::create(&temporary_path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-
-    fs::rename(&temporary_path, path)?;
-
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-
-    Ok(())
+    write_atomically(path, contents)
 }
 
 #[cfg(target_os = "linux")]
@@ -244,9 +60,20 @@ fn handle_bootloader_handoff(
             return HandoffOutcome::Unsafe;
         }
     };
+
+    let original_state = match BootState::parse(&original) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("[init] Invalid boot state: {e}");
+            return HandoffOutcome::Unsafe;
+        }
+    };
+
     let expected = match consume_bootloader_request(&original) {
         Ok(Some(updated)) => updated,
-        Ok(None) => return HandoffOutcome::ContinueNormalStartup(BootState::parse(&original)),
+        Ok(None) => {
+            return HandoffOutcome::ContinueNormalStartup(original_state);
+        }
         Err(e) => {
             eprintln!("[init] Invalid boot state: {e}");
             return HandoffOutcome::Unsafe;
@@ -284,9 +111,7 @@ fn handle_bootloader_handoff(
     }
 
     match read_to_string(path) {
-        Ok(actual) if actual == expected => {
-            HandoffOutcome::RestartActive(BootState::parse(&original).active)
-        }
+        Ok(actual) if actual == expected => HandoffOutcome::RestartActive(original_state.active),
         Ok(_) => {
             eprintln!("[init] Boot state did not match the expected cancellation");
             HandoffOutcome::Unsafe
@@ -406,6 +231,76 @@ fn test_candidate(path: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn recover_boot_state(
+    state_path: &std::path::Path,
+    app_directory: &std::path::Path,
+    validate_application: impl FnOnce(&std::path::Path) -> bool,
+) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+
+    let invalid = |message| Error::new(ErrorKind::InvalidData, message);
+
+    let (legacy_state, bootloader_requested) = match fs::read_to_string(state_path) {
+        Ok(contents) => {
+            if BootState::parse(&contents).is_ok() {
+                return Ok(());
+            }
+
+            match contents.trim() {
+                "app_valid" => (true, false),
+                "boot_requested" => (true, true),
+                "" => (false, false),
+                _ => return Err(invalid("unrecognized boot state")),
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => (false, false),
+        Err(error) => return Err(error),
+    };
+
+    let v1_path = app_directory.join("flxc1000-app-v1");
+    let v2_path = app_directory.join("flxc1000-app-v2");
+    let legacy_path = app_directory.join("flxc1000-app");
+
+    let v1_exists = v1_path.try_exists()?;
+    let v2_exists = v2_path.try_exists()?;
+    let legacy_exists = legacy_path.try_exists()?;
+
+    let (active, binary_path, migrate_legacy) =
+        match (legacy_state, v1_exists, v2_exists, legacy_exists) {
+            (true, false, false, true) => (AppSlot::V1, &legacy_path, true),
+            (_, true, false, false) => (AppSlot::V1, &v1_path, false),
+            (false, false, true, false) => (AppSlot::V2, &v2_path, false),
+            _ => {
+                return Err(invalid(
+                    "cannot determine an unambiguous active application slot",
+                ));
+            }
+        };
+
+    if !binary_path.is_file() || !validate_application(binary_path) {
+        return Err(invalid("recovery application failed validation"));
+    }
+
+    fs::File::open(binary_path)?.sync_all()?;
+
+    if migrate_legacy {
+        fs::rename(&legacy_path, &v1_path)?;
+    }
+
+    fs::File::open(app_directory)?.sync_all()?;
+
+    let mut state = BootState::initial();
+    state.active = active;
+    state.bootloader_requested = bootloader_requested;
+    state.write_to_path(state_path)?;
+
+    eprintln!("[init] Recovered boot state with active slot {active:?}");
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn hold_on_unsafe_boot_state() -> ! {
     eprintln!("[init] FATAL: boot state cannot be verified; refusing to continue");
 
@@ -426,12 +321,11 @@ fn main() {
     const DATA_MOUNT: &str = "/data";
     const APP_PARTITION: &str = "/dev/mmcblk0p2";
     const APP_MOUNT: &str = "/app";
-    const BOOT_STATE_PATH: &str = "/data/boot_state";
     const BOOT_BINARY: &str = "/boot/flxc1000-boot";
     const MMC_TIMEOUT: Duration = Duration::from_secs(10);
 
-    fn write_boot_state(state: &BootState) -> Result<(), std::io::Error> {
-        fs::write(BOOT_STATE_PATH, state.to_text())
+    fn write_boot_state(state: &BootState) -> std::io::Result<()> {
+        state.write()
     }
 
     fn mount_pseudo_fs() {
@@ -551,6 +445,13 @@ fn main() {
         eprintln!("Succeded to start start openssh server");
     }
 
+    if let Err(e) = recover_boot_state(Path::new(BOOT_STATE_PATH), Path::new(APP_MOUNT), |path| {
+        path.to_str().map(test_candidate).unwrap_or(false)
+    }) {
+        eprintln!("[init] Boot state recovery failed: {e}");
+        hold_on_unsafe_boot_state();
+    }
+
     let mut boot_state =
         match handle_bootloader_handoff(Path::new(BOOT_STATE_PATH), persist_consumed_request) {
             HandoffOutcome::StartBootloader => {
@@ -648,7 +549,7 @@ mod tests {
 
     #[test]
     fn test_boot_state_parsing() {
-        let state = BootState::parse("active=V2\ncandidate=V1\nmode=application");
+        let state = BootState::parse("active=V2\ncandidate=V1\nmode=application").unwrap();
 
         // Simulate failed candidate validation
         assert_eq!(state.active, AppSlot::V2);
@@ -658,7 +559,7 @@ mod tests {
 
     #[test]
     fn test_succesful_update_state() {
-        let mut state = BootState::parse("active=V2\ncandidate=V1\nmode=application");
+        let mut state = BootState::parse("active=V2\ncandidate=V1\nmode=application").unwrap();
 
         apply_candidate_result(&mut state, true);
 
@@ -669,7 +570,7 @@ mod tests {
 
     #[test]
     fn test_rollback_state() {
-        let mut state = BootState::parse("active=V2\ncandidate=V1\nmode=application\n");
+        let mut state = BootState::parse("active=V2\ncandidate=V1\nmode=application\n").unwrap();
 
         apply_candidate_result(&mut state, false);
 
@@ -680,7 +581,7 @@ mod tests {
 
     #[test]
     fn test_boot_state_serialization() {
-        let state = BootState::parse("active=V2\ncandidate=none\nmode=application\n");
+        let state = BootState::parse("active=V2\ncandidate=none\nmode=application\n").unwrap();
 
         assert_eq!(
             state.to_text(),
@@ -690,7 +591,7 @@ mod tests {
 
     #[test]
     fn test_v1_to_v2_success() {
-        let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n");
+        let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
 
         apply_candidate_result(&mut state, true);
 
@@ -701,7 +602,7 @@ mod tests {
 
     #[test]
     fn test_v1_to_v2_rollback() {
-        let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n");
+        let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
 
         apply_candidate_result(&mut state, false);
 
@@ -712,7 +613,7 @@ mod tests {
 
     #[test]
     fn test_legacy_boot_state_defaults_to_no_diagnostics() {
-        let state = BootState::parse("active=V2\ncandidate=V1\nmode=bootloader\n");
+        let state = BootState::parse("active=V2\ncandidate=V1\nmode=bootloader\n").unwrap();
 
         assert_eq!(state.active, AppSlot::V2);
         assert_eq!(state.candidate, Some(AppSlot::V1));
@@ -723,10 +624,10 @@ mod tests {
 
     #[test]
     fn test_update_status_persistence() {
-        let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n");
+        let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
         apply_candidate_result(&mut state, true);
 
-        let restored = BootState::parse(&state.to_text());
+        let restored = BootState::parse(&state.to_text()).unwrap();
         assert_eq!(restored.active, AppSlot::V2);
         assert_eq!(restored.candidate, None);
         assert_eq!(restored.last_update, UpdateStatus::Success);
@@ -736,11 +637,12 @@ mod tests {
     #[test]
     fn test_rollback_reason_persistence() {
         for reason in [RollbackReason::MissingBinary, RollbackReason::StartupFailed] {
-            let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n");
+            let mut state =
+                BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
             apply_candidate_result(&mut state, false);
             state.rollback_reason = reason;
 
-            let restored = BootState::parse(&state.to_text());
+            let restored = BootState::parse(&state.to_text()).unwrap();
             assert_eq!(restored.active, AppSlot::V1);
             assert_eq!(restored.candidate, None);
             assert_eq!(restored.last_update, UpdateStatus::Rollback);
@@ -752,13 +654,13 @@ mod tests {
     fn test_rollback_reason_cleared_after_success() {
         let mut state = BootState::parse(
             "active=V1\ncandidate=V2\nmode=application\nlast_update=rollback\nrollback_reason=startup_failed\n",
-        );
+        ).unwrap();
         assert_eq!(state.rollback_reason, RollbackReason::StartupFailed);
 
         apply_candidate_result(&mut state, true);
         state.rollback_reason = RollbackReason::None;
 
-        let restored = BootState::parse(&state.to_text());
+        let restored = BootState::parse(&state.to_text()).unwrap();
         assert_eq!(restored.active, AppSlot::V2);
         assert_eq!(restored.last_update, UpdateStatus::Success);
         assert_eq!(restored.rollback_reason, RollbackReason::None);
@@ -1031,7 +933,7 @@ mod tests {
         let saved = fs::read_to_string(&path).unwrap();
         assert_eq!(saved, updated);
         assert!(saved.contains("mode=application"));
-        assert!(!path.with_extension("handoff.tmp").exists());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -1084,5 +986,399 @@ mod tests {
         let result = test_candidate("/tmp/flxc1000-nonexistent-test-application");
 
         assert!(!result, "Missing candidate should be rejected");
+    }
+
+    #[test]
+    fn test_consume_request_preserves_diagnostics() {
+        let original = "active=V2\r\ncandidate=V1\r\nmode=bootloader\r\nlast_update=rollback\r\nrollback_reason=startup_failed\r\nextra=keep";
+
+        let expected = "active=V2\r\ncandidate=V1\r\nmode=application\r\nlast_update=rollback\r\nrollback_reason=startup_failed\r\nextra=keep";
+
+        let updated = consume_bootloader_request(original).unwrap().unwrap();
+
+        assert_eq!(updated, expected);
+
+        let state = BootState::parse(&updated).unwrap();
+
+        assert_eq!(state.active, AppSlot::V2);
+        assert_eq!(state.candidate, Some(AppSlot::V1));
+        assert_eq!(state.last_update, UpdateStatus::Rollback);
+        assert_eq!(state.rollback_reason, RollbackReason::StartupFailed);
+        assert!(!state.bootloader_requested);
+    }
+
+    #[test]
+    fn test_consume_request_rejects_invalid_diagnostics() {
+        for contents in [
+            "active=V1\ncandidate=none\nmode=bootloader\nlast_update=invalid\n",
+            "active=V1\ncandidate=none\nmode=bootloader\nrollback_reason=invalid\n",
+            "active=V1\ncandidate=none\nmode=application\nlast_update=invalid\n",
+            "active=V1\ncandidate=none\nmode=application\nrollback_reason=invalid\n",
+        ] {
+            let error = consume_bootloader_request(contents).unwrap_err();
+
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_normal_startup_preserves_diagnostics() {
+        use std::fs;
+
+        let path = std::env::temp_dir().join(format!(
+            "flxc1000-init-normal-diagnostics-{}",
+            std::process::id()
+        ));
+
+        let contents = "active=V2\ncandidate=none\nmode=application\nlast_update=rollback\nrollback_reason=missing_binary\n";
+
+        fs::write(&path, contents).unwrap();
+
+        let outcome = handle_bootloader_handoff(&path, |_, _| {
+            panic!("Normal startup must not write boot state");
+        });
+
+        match outcome {
+            HandoffOutcome::ContinueNormalStartup(state) => {
+                assert_eq!(state.active, AppSlot::V2);
+                assert_eq!(state.candidate, None);
+                assert_eq!(state.last_update, UpdateStatus::Rollback);
+                assert_eq!(state.rollback_reason, RollbackReason::MissingBinary);
+                assert!(!state.bootloader_requested);
+            }
+            other => panic!("Unexpected handoff outcome: {other:?}"),
+        }
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    mod recovery {
+        use super::*;
+        use std::fs;
+        use std::io::ErrorKind;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        fn create_test_directory() -> PathBuf {
+            loop {
+                let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+                let path = std::env::temp_dir().join(format!(
+                    "flxc1000-recovery-{}-{}",
+                    std::process::id(),
+                    counter,
+                ));
+
+                match fs::create_dir(&path) {
+                    Ok(()) => return path,
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        continue;
+                    }
+                    Err(error) => {
+                        panic!("Failed to create test directory: {error}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn test_recovery_preserves_valid_state() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            let original = "active=V2\ncandidate=V1\nmode=bootloader\nlast_update=rollback\nrollback_reason=startup_failed\n";
+
+            fs::write(&state_path, original).unwrap();
+
+            recover_boot_state(&state_path, &directory, |_| {
+                panic!("Valid state must not require recovery");
+            })
+            .unwrap();
+
+            assert_eq!(fs::read_to_string(&state_path).unwrap(), original);
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_migrates_legacy_application() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            let legacy_path = directory.join("flxc1000-app");
+            let v1_path = directory.join("flxc1000-app-v1");
+
+            fs::write(&state_path, "app_valid\n").unwrap();
+            fs::write(&legacy_path, b"legacy application").unwrap();
+
+            recover_boot_state(&state_path, &directory, |path| {
+                assert_eq!(path, legacy_path.as_path());
+                true
+            })
+            .unwrap();
+
+            let state = BootState::read_from_path(&state_path).unwrap();
+
+            assert_eq!(state, BootState::initial());
+            assert!(!legacy_path.exists());
+            assert_eq!(fs::read(&v1_path).unwrap(), b"legacy application");
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_legacy_state_with_v1_binary() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(&state_path, "app_valid").unwrap();
+            fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+
+            recover_boot_state(&state_path, &directory, |_| true).unwrap();
+
+            assert_eq!(
+                BootState::read_from_path(&state_path).unwrap(),
+                BootState::initial()
+            );
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_missing_state_with_v1() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+
+            recover_boot_state(&state_path, &directory, |_| true).unwrap();
+
+            assert_eq!(
+                BootState::read_from_path(&state_path).unwrap(),
+                BootState::initial()
+            );
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_missing_state_with_v2() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(directory.join("flxc1000-app-v2"), b"v2").unwrap();
+
+            recover_boot_state(&state_path, &directory, |_| true).unwrap();
+
+            let state = BootState::read_from_path(&state_path).unwrap();
+
+            assert_eq!(state.active, AppSlot::V2);
+            assert_eq!(state.candidate, None);
+            assert!(!state.bootloader_requested);
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_empty_state() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(&state_path, "").unwrap();
+            fs::write(directory.join("flxc1000-app-v2"), b"v2").unwrap();
+
+            recover_boot_state(&state_path, &directory, |_| true).unwrap();
+
+            let state = BootState::read_from_path(&state_path).unwrap();
+
+            assert_eq!(state.active, AppSlot::V2);
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_rejects_ambiguous_slots() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+            fs::write(directory.join("flxc1000-app-v2"), b"v2").unwrap();
+
+            let error = recover_boot_state(&state_path, &directory, |_| {
+                panic!("Ambiguous state must not select a binary")
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(!state_path.exists());
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_rejects_missing_binaries() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            let error = recover_boot_state(&state_path, &directory, |_| {
+                panic!("No application is available")
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(!state_path.exists());
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_preserves_corrupted_state() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            let original = "active=INVALID\ncandidate=none\nmode=application\n";
+
+            fs::write(&state_path, original).unwrap();
+            fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+
+            let error = recover_boot_state(&state_path, &directory, |_| {
+                panic!("Corrupted state must not be overwritten")
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&state_path).unwrap(), original);
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_rejects_failed_application_validation() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            let legacy_path = directory.join("flxc1000-app");
+
+            fs::write(&state_path, "app_valid").unwrap();
+            fs::write(&legacy_path, b"invalid application").unwrap();
+
+            let error = recover_boot_state(&state_path, &directory, |_| false).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(legacy_path.exists());
+            assert!(!directory.join("flxc1000-app-v1").exists());
+
+            assert_eq!(fs::read_to_string(&state_path).unwrap(), "app_valid");
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_legacy_bootloader_request() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+            let v1_path = directory.join("flxc1000-app-v1");
+
+            fs::write(&state_path, "boot_requested\n").unwrap();
+            fs::write(&v1_path, b"v1").unwrap();
+
+            recover_boot_state(&state_path, &directory, |_| true).unwrap();
+
+            let state = BootState::read_from_path(&state_path).unwrap();
+
+            assert_eq!(state.active, AppSlot::V1);
+            assert_eq!(state.candidate, None);
+            assert!(state.bootloader_requested);
+
+            let outcome = handle_bootloader_handoff(&state_path, persist_consumed_request);
+
+            assert!(matches!(outcome, HandoffOutcome::StartBootloader));
+
+            let restored = BootState::read_from_path(&state_path).unwrap();
+
+            assert!(!restored.bootloader_requested);
+            assert_eq!(restored.active, AppSlot::V1);
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_resumes_interrupted_legacy_migration() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            let legacy_path = directory.join("flxc1000-app");
+            let v1_path = directory.join("flxc1000-app-v1");
+
+            fs::write(&state_path, "app_valid\n").unwrap();
+            fs::write(&legacy_path, b"legacy application").unwrap();
+
+            // Simulate interruption after renaming the application
+            // but before persisting the modern BootState.
+            fs::rename(&legacy_path, &v1_path).unwrap();
+
+            recover_boot_state(&state_path, &directory, |path| {
+                assert_eq!(path, v1_path.as_path());
+                true
+            })
+            .unwrap();
+
+            let state = BootState::read_from_path(&state_path).unwrap();
+
+            assert_eq!(state, BootState::initial());
+            assert!(!legacy_path.exists());
+            assert!(v1_path.is_file());
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_rejects_ambiguous_legacy_request() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(&state_path, "boot_requested\n").unwrap();
+
+            fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+
+            fs::write(directory.join("flxc1000-app-v2"), b"v2").unwrap();
+
+            let error = recover_boot_state(&state_path, &directory, |_| {
+                panic!("Ambiguous state must not select a slot")
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+
+            assert_eq!(fs::read_to_string(&state_path).unwrap(), "boot_requested\n");
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn test_recovery_rejects_unreadable_state() {
+            let directory = create_test_directory();
+            let state_path = directory.join("boot_state");
+
+            fs::write(&state_path, [0xff]).unwrap();
+
+            fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+
+            let error = recover_boot_state(&state_path, &directory, |_| {
+                panic!("Unreadable state must not be overwritten")
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(fs::read(&state_path).unwrap(), vec![0xff]);
+
+            fs::remove_dir_all(&directory).unwrap();
+        }
     }
 }

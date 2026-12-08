@@ -13,6 +13,7 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,8 @@ use ace_server::security_provider::{SecurityError, SecurityProvider};
 use ace_server::server::UdsServer;
 use ace_sim::clock::Instant as AceInstant;
 use ace_sim::io::{InboundFrame, NodeAddress};
+
+use flxc1000_boot_state::{set_boot_mode, write_atomically, BOOT_STATE_PATH};
 
 use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
 use flxc1000_doip::DoipEvent;
@@ -40,8 +43,6 @@ const VIN: &[u8; 17] = b"FLXC1000TEST00001";
 
 /// App variant identification: DID 0xF100 = 0x000101
 const VARIANT_ID: [u8; 3] = [0x00, 0x01, 0x01];
-
-const BOOT_STATE_PATH: &str = "/data/boot_state";
 
 /// GPIO pins for the 5-LED bar (active-high, header pins 29-37 odd).
 /// LED1 (dimmest) → LED5 (brightest). GND on pin 39.
@@ -67,45 +68,16 @@ const DTC_CODE1: [u8; 3] = [0x01, 0xE2, 0x40]; // 0x01E240
 const DTC_CODE2: [u8; 3] = [0x03, 0x94, 0x47]; // 0x039447
 
 fn request_bootloader() -> std::io::Result<()> {
-    let contents = fs::read_to_string(BOOT_STATE_PATH)?;
-
-    fs::write(BOOT_STATE_PATH, bootloader_state(&contents)?)
+    request_bootloader_at_path(Path::new(BOOT_STATE_PATH))
 }
 
-fn bootloader_state(contents: &str) -> std::io::Result<String> {
-    let mut new_contents = String::new();
-    let mut found_mode = false;
-    for line in contents.lines() {
-        if line.starts_with("mode=") {
-            found_mode = true;
-            new_contents.push_str("mode=bootloader\n");
-        } else {
-            new_contents.push_str(line);
-            new_contents.push('\n');
-        }
-    }
+fn request_bootloader_at_path(path: &Path) -> std::io::Result<()> {
+    let contents = fs::read_to_string(path)?;
 
-    if !found_mode {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "boot state is missing mode=",
-        ));
-    }
-    Ok(new_contents)
+    let modified = set_boot_mode(&contents, true)?;
+
+    write_atomically(path, &modified)
 }
-
-#[test]
-fn bootloader_state_requires_mode() {
-    assert_eq!(
-        bootloader_state("active=A\n").unwrap_err().kind(),
-        std::io::ErrorKind::InvalidData
-    );
-    assert_eq!(
-        bootloader_state("active=A\nmode=app\n").unwrap(),
-        "active=A\nmode=bootloader\n"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Shared state
 // ---------------------------------------------------------------------------
@@ -752,4 +724,126 @@ async fn wait_for_eth_interface() -> String {
     }
     tracing::warn!("No network interface found after 10s, defaulting to eth0");
     "eth0".to_string()
+}
+
+#[cfg(test)]
+mod boot_state_tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn create_test_directory() -> PathBuf {
+        loop {
+            let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+            let path = std::env::temp_dir().join(format!(
+                "flxc1000-app-boot-state-{}-{}",
+                std::process::id(),
+                counter,
+            ));
+
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(error) => {
+                    panic!("Failed to create test directory: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_request_bootloader_persists_mode() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+
+        fs::write(&path, "active=V1\ncandidate=none\nmode=application\n").unwrap();
+
+        request_bootloader_at_path(&path).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "active=V1\ncandidate=none\nmode=bootloader\n"
+        );
+
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_request_bootloader_preserves_fields() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+
+        let original = "active=V2\r\ncandidate=V1\r\nmode=application\r\nlast_update=rollback\r\nrollback_reason=startup_failed\r\nextra=keep";
+
+        fs::write(&path, original).unwrap();
+
+        request_bootloader_at_path(&path).unwrap();
+
+        let expected = "active=V2\r\ncandidate=V1\r\nmode=bootloader\r\nlast_update=rollback\r\nrollback_reason=startup_failed\r\nextra=keep";
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_request_bootloader_rejects_invalid_state() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+
+        for contents in [
+            "",
+            "active=A\nmode=app\n",
+            "active=V1\ncandidate=none\n",
+            "active=V1\ncandidate=V1\nmode=application\n",
+            "active=V1\ncandidate=none\nmode=application\nmode=bootloader\n",
+        ] {
+            fs::write(&path, contents).unwrap();
+
+            let error = request_bootloader_at_path(&path).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        }
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_request_bootloader_missing_file() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+
+        let error = request_bootloader_at_path(&path).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(!path.exists());
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_request_bootloader_already_requested() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+
+        let contents = "active=V2\ncandidate=none\nmode=bootloader\n";
+
+        fs::write(&path, contents).unwrap();
+
+        request_bootloader_at_path(&path).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
 }

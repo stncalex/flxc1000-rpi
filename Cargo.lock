@@ -249,6 +249,7 @@ version = "0.1.0"
 dependencies = [
  "ace-server",
  "ace-sim",
+ "flxc1000-boot-state",
  "flxc1000-doip",
  "heapless",
  "nix",
@@ -264,6 +265,7 @@ version = "0.1.0"
 dependencies = [
  "ace-server",
  "ace-sim",
+ "flxc1000-boot-state",
  "flxc1000-doip",
  "heapless",
  "nix",
@@ -272,6 +274,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "flxc1000-boot-state"
+version = "0.1.0"
 
 [[package]]
 name = "flxc1000-doip"
@@ -287,6 +293,7 @@ dependencies = [
 name = "flxc1000-init"
 version = "0.1.0"
 dependencies = [
+ "flxc1000-boot-state",
  "nix",
 ]
 

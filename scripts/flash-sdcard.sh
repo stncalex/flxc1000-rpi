@@ -107,6 +107,6 @@ esac
 
 echo ""
 echo "==> Done! SD card is ready."
-echo "    The image includes flxc1000-app and boot_state (app_valid)."
+echo "    The image includes the initial A/B boot_state and V1 application when available."
 echo "    Insert into RPi and power on."
 echo "    DoIP server will listen on port 13400."

@@ -10,7 +10,7 @@
 
 [workspace]
 resolver = "2"
-members = ["flxc1000-init", "flxc1000-boot", "flxc1000-app", "flxc1000-doip"]
+members = ["flxc1000-init", "flxc1000-boot", "flxc1000-app", "flxc1000-doip", "flxc1000-boot-state"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = [
@@ -42,3 +42,4 @@ ace-sim = { git = "https://github.com/samp-reston/ace.git", rev = "7a5b61e9d5958
 ] }
 
 flxc1000-doip = { path = "flxc1000-doip" }
+flxc1000-boot-state = { path = "flxc1000-boot-state" }
