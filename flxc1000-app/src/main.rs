@@ -442,6 +442,32 @@ async fn shutdown_hardware(
     }
 }
 
+async fn poweroff_if_init() {
+    // Regular processes can exit normally.
+    if std::process::id() != 1 {
+        return;
+    }
+
+    tracing::info!("Running as PID 1, powering off the system");
+
+    // Flush pending filesystem writes before powering off.
+    unsafe {
+        nix::libc::sync();
+    }
+
+    let result = unsafe { nix::libc::reboot(nix::libc::RB_POWER_OFF) };
+
+    if result == -1 {
+        tracing::error!(
+            "System poweroff failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    // PID 1 must not exit, even if poweroff fails.
+    std::future::pending::<()>().await;
+}
+
 fn do_hard_reset() -> ! {
     let c_path = CString::new("/init").expect("invalid path");
     let argv = [c_path.clone()];
@@ -680,6 +706,7 @@ async fn main() {
     }
     #[cfg(feature = "hw")]
     shutdown_hardware(&shared, &rgb_thread, &oled_thread).await;
+    poweroff_if_init().await;
 }
 
 async fn configure_network() -> String {
@@ -913,5 +940,14 @@ mod tests {
         assert_eq!(buf[0], ROUTINE_ABORTED);
 
         assert_eq!(handler.shared.rgb_led_mask.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn poweroff_returns_for_normal_process() {
+        assert_ne!(std::process::id(), 1);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), poweroff_if_init()).await;
+
+        assert!(result.is_ok(), "Normal processes must be allowed to exit");
     }
 }
