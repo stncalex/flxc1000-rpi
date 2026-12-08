@@ -356,16 +356,6 @@ fn main() {
             MsFlags::empty(),
             None::<&str>,
         );
-
-        // Required for interactive SSH terminals
-        let _ = fs::create_dir_all("/dev/pts");
-        let _ = mount(
-            Some("devpts"),
-            "/dev/pts",
-            Some("devpts"),
-            MsFlags::empty(),
-            None::<&str>,
-        );
     }
 
     fn mount_partition(device: &str, target: &str, fstype: &str) -> Result<(), String> {
@@ -441,13 +431,6 @@ fn main() {
     if let Err(e) = mount_partition(APP_PARTITION, APP_MOUNT, "ext4") {
         eprintln!("[init] Failed to mount /app: {} — falling back to boot", e);
         exec_binary(BOOT_BINARY);
-    }
-
-    // Start SSH Server
-    if let Err(e) = Command::new("/usr/sbin/sshd").spawn() {
-        eprintln!("Failed to start start openssh server {:?}", e);
-    } else {
-        eprintln!("Succeded to start start openssh server");
     }
 
     if let Err(e) = recover_boot_state(
@@ -527,6 +510,8 @@ fn main() {
             Err(reason) => reason,
             Ok(mut trial) => {
                 let expected_trial = trial.clone();
+                let mut expected_promotion = expected_trial.clone();
+                apply_candidate_result(&mut expected_promotion, RollbackReason::None);
                 let result = execute_trial(
                     &mut trial,
                     &mut application_command(binary),
@@ -544,7 +529,15 @@ fn main() {
                         exec_binary(BOOT_BINARY)
                     }
                     HandoffOutcome::RestartActive(slot) => run_confirmed(slot, state_path),
-                    HandoffOutcome::ContinueNormalStartup(_) => {}
+                    HandoffOutcome::ContinueNormalStartup(ref observed)
+                        if [&boot_state, &expected_trial, &expected_promotion]
+                            .contains(&observed) => {}
+                    HandoffOutcome::ContinueNormalStartup(_) => {
+                        eprintln!(
+                            "[init] Boot state changed unexpectedly; refusing to overwrite it"
+                        );
+                        exec_binary(BOOT_BINARY);
+                    }
                 }
                 if trial.candidate.is_none() {
                     eprintln!(
@@ -1045,6 +1038,35 @@ mod tests {
         assert_eq!(state.rollback_reason, RollbackReason::TrialInterrupted);
         assert_eq!(state.active, AppSlot::V1);
         assert!(!state.trial_started);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_and_non_executable_candidate_roll_back_without_trial() {
+        use std::{fs, time::SystemTime};
+        let directory = std::env::temp_dir().join(format!(
+            "flxc-invalid-candidate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let candidate = directory.join("candidate");
+        for exists in [false, true] {
+            if exists {
+                fs::write(&candidate, b"not executable").unwrap();
+            }
+            let mut state = BootState::initial();
+            state.replace_candidate(Some(AppSlot::V2));
+            let reason = start_trial(&state, usable_binary(&candidate)).unwrap_err();
+            apply_candidate_result(&mut state, reason);
+            assert_eq!(state.active, AppSlot::V1);
+            assert_eq!(state.candidate, None);
+            assert_eq!(state.rollback_reason, RollbackReason::MissingBinary);
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(target_os = "linux")]

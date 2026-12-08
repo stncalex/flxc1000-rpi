@@ -292,6 +292,15 @@ async fn handle_diagnostic_message(
     };
 
     let msg = DiagnosticMessage::parse(payload).ok_or("Invalid diagnostic message")?;
+    if msg.source_address != tester_address {
+        let nack = DiagnosticMessageNack {
+            source_address: ecu_address,
+            target_address: tester_address,
+            nack_code: 0x02, // Invalid source address
+        };
+        stream.write_all(&nack.encode()).await?;
+        return Err("Diagnostic source address does not match routing activation".into());
+    }
 
     // Check target address
     if msg.target_address != ecu_address && msg.target_address != 0xFFFF {
@@ -413,6 +422,42 @@ mod tests {
             Some(DoipEvent::Request(request)) => request,
             _ => panic!("expected a diagnostic request"),
         }
+    }
+
+    #[tokio::test]
+    async fn diagnostic_source_must_match_routing_activation() {
+        let (mut client, server) = tcp_pair().await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let task = tokio::spawn(handle_connection(server, 0x1000, tx));
+        activate(&mut client).await;
+        client
+            .write_all(
+                &DiagnosticMessage {
+                    source_address: 0x0e01,
+                    target_address: 0x1000,
+                    user_data: vec![0x10, 2],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        assert_wire(
+            &mut client,
+            &DiagnosticMessageNack {
+                source_address: 0x1000,
+                target_address: 0x0e00,
+                nack_code: 0x02,
+            }
+            .encode(),
+        )
+        .await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap(),
+            Some(DoipEvent::Disconnected { .. })
+        ));
+        task.await.unwrap();
     }
 
     async fn send_and_expect(client: &mut TcpStream, request: &UdsRequest, data: &[u8]) {

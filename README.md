@@ -50,6 +50,11 @@ interface without waiting for carrier.
 ### Updates, trial startup and recovery
 
 The bootloader requires the programming session and SecurityAccess for an upload.
+Level 3 is checked before dispatch for all three flash services. The same DoIP
+connection must enter programming, unlock and finish the transfer; reconnecting
+requires a new session and unlock. RequestDownload supports equal address and
+size widths (including CDA's `0x44` and `0x22`); unequal widths are rejected
+because the pinned ACE decoder reverses the ALFID nibbles.
 It checks the supported download format, request size, available storage, transfer
 block bounds and sequence, and received and on-disk lengths. It publishes only to
 the inactive slot and records the image as a candidate. **There is no cryptographic
@@ -68,6 +73,22 @@ the prior active slot and clears the candidate with a rollback reason. No trial
 overwrites the prior binary. If a confirmed app exits, init enters the bootloader
 without changing the confirmed slot; later cold boots still select that slot.
 This does not detect hangs after readiness or automatically roll back runtime failures.
+
+TransferExit is synchronous: `77` is sent only after publication and state
+persistence. There is no finalization ResponsePending producer, so SD-card I/O
+can exceed the advertised 50 ms P2. A timeout is not proof that no candidate
+was published. DoIP can forward pending and terminal frames, but asynchronous
+finalization needs request-bound cancellation and a refresh cadence compatible
+with the deployed CDA `CP_P6Star`.
+
+Each transfer exclusively creates a separate staging file. Normal aborts remove
+the file belonging to that transfer. An abrupt shutdown may leave a staging
+file behind; it is never selected for boot or reused by a later transfer.
+
+The optional bootloader progress indicator uses 24 WS2812 LEDs on BCM GPIO18
+(PWM channel 0, DMA channel 10, 800 kHz) on the supported Raspberry Pi 3/4
+images, subject to the `rs_ws281x` board/driver support. It is not required for
+software download or trial readiness.
 
 Recovery policy:
 
@@ -364,7 +385,7 @@ Total duration: ~1.5 s.
 
 ## Development Tips
 
-- **Host check (no hardware):** `cargo check -p flxc1000-boot -p flxc1000-doip -p flxc1000-init` compiles on macOS/Linux without issues. `flxc1000-app` requires the Linux target due to `rppal`.
+- **Linux host check (no hardware):** `cargo check --workspace`. Install a C toolchain and libclang development libraries for `rs_ws281x`/bindgen (for example `build-essential clang libclang-dev` on Debian/Ubuntu). The Raspberry Pi binaries use Linux APIs; native macOS workspace builds are not supported. Use a Linux container or Linux host for `cargo zigbuild --target aarch64-unknown-linux-musl --release --workspace` (requires Zig and cargo-zigbuild).
 - **Fast iteration:** Use `./scripts/qemu-run.sh boot` — it runs the static aarch64 binary in user-mode emulation with zero boot time.
 - **ace-server upgrade:** Update the `rev` in `Cargo.toml` workspace dependencies to pull a newer ace commit.
 - **Adding a new UDS service:** Implement the corresponding method on `ServerHandler` in the boot/app `main.rs`. If ace-server doesn't dispatch it (like 0x14/0x19), add a pre-filter in the main loop.

@@ -300,6 +300,14 @@ pub fn set_boot_mode(contents: &str, bootloader_requested: bool) -> std::io::Res
 }
 
 pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_with_directory_sync(path, contents, |parent| File::open(parent)?.sync_all())
+}
+
+fn write_with_directory_sync(
+    path: &Path,
+    contents: &str,
+    mut sync_directory: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -333,7 +341,18 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         drop(file);
 
         fs::rename(&temporary_path, path)?;
-        File::open(parent)?.sync_all()?;
+        if let Err(first) = sync_directory(parent) {
+            // Rename already succeeded. Recover a transient sync failure only
+            // if the intended state is still visible and the retry succeeds.
+            if !fs::read(path).is_ok_and(|actual| actual == contents.as_bytes())
+                || sync_directory(parent).is_err()
+            {
+                return Err(Error::new(
+                    first.kind(),
+                    format!("boot state renamed; directory durability unconfirmed: {first}"),
+                ));
+            }
+        }
 
         Ok(())
     })();
@@ -346,6 +365,32 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directory_sync_failure_after_rename_reports_visible_state_and_retries() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+        for recover in [true, false] {
+            fs::write(&path, "old").unwrap();
+            let mut attempts = 0;
+            let result = write_with_directory_sync(&path, "new", |_| {
+                attempts += 1;
+                assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+                if recover && attempts == 2 {
+                    Ok(())
+                } else {
+                    Err(Error::other("injected sync failure"))
+                }
+            });
+            assert_eq!(attempts, 2);
+            if recover {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("renamed"));
+            }
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn trial_round_trip_mode_change_and_replacement() {
         let directory = create_test_directory();

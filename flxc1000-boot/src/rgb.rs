@@ -1,3 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Copyright (c) Contributors to the Eclipse Foundation
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 use rs_ws281x::{ChannelBuilder, ControllerBuilder, StripType};
 
 use std::{
@@ -27,7 +40,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             0,
             ChannelBuilder::new()
                 .pin(18)
-                .count(24)
+                .count(LED_COUNT)
                 .strip_type(StripType::Ws2812)
                 .brightness(32)
                 .build(),
@@ -54,7 +67,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
                 controller.leds_mut(0)[position - 1] = [70, 100, 110, 0];
             }
 
-            position = (position + 1) % 24;
+            position = (position + 1) % LED_COUNT as usize;
         } else {
             for led in controller.leds_mut(0) {
                 *led = [0, 0, 0, 0];
@@ -67,6 +80,6 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             .render()
             .map_err(|e| format!("Failed to render update LEDs: {e:?}"))?;
 
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(UPDATE_DELAY_MS));
     }
 }

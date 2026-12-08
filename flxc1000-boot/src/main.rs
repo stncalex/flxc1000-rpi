@@ -14,9 +14,9 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ace_server::config::*;
@@ -258,7 +258,57 @@ fn validate_download_capacity(
 }
 
 fn create_staged_download(path: &std::path::Path) -> std::io::Result<File> {
-    File::create(path)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+struct StagingPath {
+    path: std::path::PathBuf,
+    identity: (u64, u64),
+}
+
+impl StagingPath {
+    fn create(base: &str) -> std::io::Result<(File, Self)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path: std::path::PathBuf = format!(
+                "{base}.{}.{}",
+                process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )
+            .into();
+            match create_staged_download(&path) {
+                Ok(file) => {
+                    let metadata = file.metadata()?;
+                    return Ok((
+                        file,
+                        Self {
+                            path,
+                            identity: (metadata.dev(), metadata.ino()),
+                        },
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn owns_path(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == self.identity)
+    }
+}
+
+impl Drop for StagingPath {
+    fn drop(&mut self) {
+        if self.owns_path() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn clear_candidate(state: &mut BootState, path: &std::path::Path) -> std::io::Result<()> {
@@ -314,6 +364,7 @@ struct SharedState {
 #[derive(Default)]
 struct TransferState {
     transfer_file: Option<File>,
+    staging: Option<StagingPath>,
     expected_size: usize,
     received_size: usize,
     target_slot: Option<AppSlot>,
@@ -361,6 +412,7 @@ fn handle_disconnect(connection_id: u64, transfer: &Mutex<TransferState>, shared
     }
 }
 
+#[cfg(test)]
 fn transfer_owned_by_other(connection_id: u64, transfer: &Mutex<TransferState>) -> bool {
     let transfer = transfer.lock().unwrap();
 
@@ -463,7 +515,7 @@ impl ServerHandler for BootHandler {
             "RequestDownload: selected inactive application slot"
         );
 
-        let file = create_staged_download(std::path::Path::new(target_path)).map_err(|e| {
+        let (file, staging) = StagingPath::create(target_path).map_err(|e| {
             tracing::error!(
                 error = %e,
                 "Failed to create temporary download file"
@@ -482,6 +534,7 @@ impl ServerHandler for BootHandler {
             let mut transfer = self.transfer.lock().unwrap();
 
             transfer.transfer_file = Some(file);
+            transfer.staging = Some(staging);
             transfer.target_slot = Some(target_slot);
             transfer.expected_size = expected_size;
             transfer.received_size = 0;
@@ -570,7 +623,7 @@ impl ServerHandler for BootHandler {
         _buf: &mut [u8],
     ) -> Result<usize, BuiltinNrc> {
         // 1. Take ownership of the downloaded file and transfer metadata.
-        let (file, target_slot, expected_size, received_size) = {
+        let (file, staging, target_slot, expected_size, received_size) = {
             let mut transfer = self.transfer.lock().unwrap();
 
             if transfer.transfer_file.is_none()
@@ -584,6 +637,7 @@ impl ServerHandler for BootHandler {
                 .ok_or(BuiltinNrc::RequestSequenceError)?;
 
             let target_slot = transfer.target_slot.take();
+            let staging = transfer.staging.take();
             let expected_size = transfer.expected_size;
             let received_size = transfer.received_size;
 
@@ -592,7 +646,7 @@ impl ServerHandler for BootHandler {
             // Stop the update animation, including if finalization fails.
             self.shared.update_active.store(false, Ordering::Relaxed);
 
-            (file, target_slot, expected_size, received_size)
+            (file, staging, target_slot, expected_size, received_size)
         };
 
         // 2. Check the actual file length before the image can be published.
@@ -624,19 +678,16 @@ impl ServerHandler for BootHandler {
             BuiltinNrc::GeneralProgrammingFailure
         })?;
 
-        // Close the file before finalizing it.
-        drop(file);
-
         // 4. Retrieve the inactive application slot.
         let target_slot = target_slot.ok_or(BuiltinNrc::RequestSequenceError)?;
 
-        let download_path = staged_download_path(target_slot);
+        let staging = staging.ok_or(BuiltinNrc::GeneralProgrammingFailure)?;
         let target_path = target_slot.binary_path();
 
         // 5. Make the staged application executable.
         let permissions = std::fs::Permissions::from_mode(0o755);
 
-        std::fs::set_permissions(download_path, permissions).map_err(|e| {
+        file.set_permissions(permissions).map_err(|e| {
             tracing::error!(
                 error = %e,
                 "Failed to set downloaded application permissions"
@@ -646,16 +697,14 @@ impl ServerHandler for BootHandler {
         })?;
 
         // 6. Sync the file again after changing permissions.
-        File::open(download_path)
-            .and_then(|file| file.sync_all())
-            .map_err(|e| {
-                tracing::error!(
-                    error = %e,
-                    "Failed to sync staged executable"
-                );
+        file.sync_all().map_err(|e| {
+            tracing::error!(
+                error = %e,
+                "Failed to sync staged executable"
+            );
 
-                BuiltinNrc::GeneralProgrammingFailure
-            })?;
+            BuiltinNrc::GeneralProgrammingFailure
+        })?;
 
         // 7. Read and verify the current boot state before publishing.
         let boot_state_contents = std::fs::read_to_string(BOOT_STATE_PATH).map_err(|e| {
@@ -677,7 +726,11 @@ impl ServerHandler for BootHandler {
         }
 
         // 8. Finalize the binary in the inactive slot.
-        std::fs::rename(download_path, target_path).map_err(|e| {
+        if !staging.owns_path() || !file.metadata().is_ok_and(|m| m.nlink() == 1) {
+            tracing::error!("Staged download path no longer identifies the private file");
+            return Err(BuiltinNrc::GeneralProgrammingFailure);
+        }
+        std::fs::rename(&staging.path, target_path).map_err(|e| {
             tracing::error!(
                 error = %e,
                 "Failed to finalize application binary"
@@ -833,6 +886,76 @@ fn ace_now(boot: &std::time::Instant) -> AceInstant {
     AceInstant::from_micros(boot.elapsed().as_micros() as u64)
 }
 
+fn dispatch_request<S: SecurityProvider>(
+    server: &mut DiagnosticServer<BootHandler, S>,
+    owner: &mut Option<u64>,
+    connection: u64,
+    frame: &InboundFrame<'_>,
+    now: AceInstant,
+) -> Option<u8> {
+    if server.session_type() == 1 {
+        *owner = None;
+    }
+    let sid = frame.data.first().copied()?;
+    // ACE #12: ServiceConfig::secured does not enforce security at this pin.
+    // Leave wrong-session rejection to ACE.
+    if matches!(sid, 0x34 | 0x36 | 0x37) && server.session_type() == 2 {
+        if server.security_level() != 3 {
+            return Some(0x33);
+        }
+        if *owner != Some(connection) {
+            return Some(0x21);
+        }
+    }
+    if owner.is_some_and(|id| id != connection) {
+        return Some(0x21);
+    }
+    if sid == 0x34 && server.session_type() == 2 {
+        if let Err(nrc) = validate_download_frame(frame.data) {
+            return Some(nrc);
+        }
+    }
+    if let Err(error) = server.handle(frame, now) {
+        tracing::warn!(?error, "ACE failed to handle diagnostic request");
+    }
+    *owner = (server.session_type() != 1).then_some(connection);
+    None
+}
+
+fn validate_download_frame(data: &[u8]) -> Result<(), u8> {
+    let alfid = *data.get(2).ok_or(0x13u8)?;
+    let address = usize::from(alfid & 0x0f);
+    let size = usize::from(alfid >> 4);
+    if data.len() != 3 + address + size {
+        return Err(0x13);
+    }
+    if address == 0 || address != size {
+        return Err(0x31);
+    }
+    Ok(())
+}
+
+fn revoke_disconnected_owner<S: SecurityProvider>(
+    server: &mut DiagnosticServer<BootHandler, S>,
+    owner: &mut Option<u64>,
+    connection: u64,
+    now: AceInstant,
+) {
+    if *owner == Some(connection) {
+        // Clear session, unlock and pending seed without losing lockout counters.
+        let ecu = NodeAddress(u32::from(ECU_ADDRESS));
+        let frame = InboundFrame::new(ecu.clone(), ecu, &[0x10, 0x81]);
+        if let Err(error) = server.handle(&frame, now) {
+            tracing::error!(?error, "Failed to reset disconnected diagnostic owner");
+        }
+        let mut outbox = Default::default();
+        let _ = server.drain_outbox(&mut outbox);
+        if server.session_type() == 1 {
+            *owner = None;
+        }
+    }
+}
+
 fn tick_diagnostics(server: &mut DiagnosticServer<BootHandler, BootSecurity>, now: AceInstant) {
     if let Err(error) = server.tick(now) {
         tracing::warn!(?error, "ACE diagnostic tick failed");
@@ -917,6 +1040,7 @@ async fn main() {
 
     tracing::info!("Boot ECU ready, waiting for diagnostic requests");
 
+    let mut diagnostic_owner = None;
     loop {
         let req = tokio::select! {
             event = uds_rx.recv() => {
@@ -930,6 +1054,8 @@ async fn main() {
                         );
 
                         handle_disconnect(connection_id, &transfer, &shared);
+                        revoke_disconnected_owner(&mut server, &mut diagnostic_owner, connection_id, ace_now(&boot_time));
+                        shared.session_type.store(server.session_type(), Ordering::Relaxed);
 
                         continue;
                     }
@@ -978,16 +1104,6 @@ async fn main() {
             .session_type
             .store(server.session_type(), Ordering::Relaxed);
 
-        let transfer_owned_by_other = transfer_owned_by_other(req.connection_id, &transfer);
-
-        if transfer_owned_by_other && matches!(req.data.first(), Some(0x34 | 0x36 | 0x37)) {
-            if let Err(error) = req.response_tx.send(vec![0x7F, req.data[0], 0x21]).await {
-                tracing::warn!(?error, "Failed to send UDS response");
-            }
-
-            continue;
-        }
-
         let src = NodeAddress(u32::from(req.source_address));
         let frame = InboundFrame::new(
             src.clone(),
@@ -997,8 +1113,17 @@ async fn main() {
 
         let previous_session = server.session_type();
 
-        if let Err(error) = server.handle(&frame, now) {
-            tracing::warn!(?error, "ACE failed to handle diagnostic request");
+        if let Some(nrc) = dispatch_request(
+            &mut server,
+            &mut diagnostic_owner,
+            req.connection_id,
+            &frame,
+            now,
+        ) {
+            if let Err(error) = req.response_tx.send(vec![0x7f, req.data[0], nrc]).await {
+                tracing::warn!(?error, "Failed to send UDS response");
+            }
+            continue;
         }
 
         handle_session_transition(previous_session, server.session_type(), &transfer, &shared);
@@ -1060,6 +1185,190 @@ async fn main() {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn production_dispatch_locks_flash_and_revokes_connection_authorization() {
+        fn exchange(
+            server: &mut DiagnosticServer<BootHandler, BootSecurity>,
+            owner: &mut Option<u64>,
+            connection: u64,
+            data: &[u8],
+            now: AceInstant,
+        ) -> Vec<u8> {
+            let frame =
+                InboundFrame::new(NodeAddress(0xe80), NodeAddress(ECU_ADDRESS.into()), data);
+            if let Some(nrc) = dispatch_request(server, owner, connection, &frame, now) {
+                return vec![0x7f, data[0], nrc];
+            }
+            let mut outbox = Default::default();
+            server.drain_outbox(&mut outbox).unwrap();
+            assert_eq!(outbox.len(), 1);
+            outbox[0].1.to_vec()
+        }
+
+        let directory = recovery_fixture("dispatch");
+        let original = directory.join("confirmed");
+        std::fs::write(&original, b"unchanged").unwrap();
+        let (shared, transfer) = active_transfer_fixture();
+        // A writable fixture catches accidental handler entry without touching /app.
+        let (file, stage) =
+            StagingPath::create(directory.join("staged").to_str().unwrap()).unwrap();
+        let staged = stage.path.clone();
+        {
+            let mut transfer = transfer.lock().unwrap();
+            transfer.transfer_file = Some(file);
+            transfer.staging = Some(stage);
+        }
+        let handler = BootHandler {
+            shared: Arc::clone(&shared),
+            transfer: Arc::clone(&transfer),
+        };
+        let mut server = DiagnosticServer::new(
+            boot_server_config(),
+            handler,
+            BootSecurity,
+            NodeAddress(ECU_ADDRESS.into()),
+        );
+        let mut owner = None;
+        let mut now = AceInstant::ZERO;
+        let download = [0x34, 0, 0x22, 0, 0, 0, 100];
+        assert_eq!(
+            exchange(&mut server, &mut owner, 1, &download, now),
+            [0x7f, 0x34, 0x7f]
+        );
+        assert_eq!(
+            exchange(&mut server, &mut owner, 1, &[0x10, 2], now)[0],
+            0x50
+        );
+        for request in [&download[..], &[0x36, 2, 0xba], &[0x37]] {
+            assert_eq!(
+                exchange(&mut server, &mut owner, 1, request, now),
+                [0x7f, request[0], 0x33]
+            );
+        }
+        assert_eq!(std::fs::metadata(&staged).unwrap().len(), 0);
+        assert_eq!(std::fs::read(&original).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        let unlock = |server: &mut _, owner: &mut _, connection, now| {
+            let seed = exchange(server, owner, connection, &[0x27, 3], now);
+            let key =
+                (u32::from_be_bytes(seed[2..].try_into().unwrap()) ^ 0xdead_beef).to_be_bytes();
+            let request = [0x27, 4, key[0], key[1], key[2], key[3]];
+            assert_eq!(
+                exchange(server, owner, connection, &request, now),
+                [0x67, 4]
+            );
+        };
+        unlock(&mut server, &mut owner, 1, now);
+        assert_eq!(
+            exchange(&mut server, &mut owner, 1, &[0x36, 2, 0xba], now),
+            [0x76, 2]
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), [0xba]);
+        for request in [&download[..], &[0x10, 1], &[0x11, 1], &[0x27, 3]] {
+            assert_eq!(
+                exchange(&mut server, &mut owner, 2, request, now),
+                [0x7f, request[0], 0x21]
+            );
+        }
+        handle_disconnect(1, &transfer, &shared);
+        revoke_disconnected_owner(&mut server, &mut owner, 1, now);
+        assert!(!staged.exists());
+        assert_eq!(
+            (owner, server.session_type(), server.security_level()),
+            (None, 1, 0)
+        );
+        assert_eq!(
+            exchange(&mut server, &mut owner, 2, &[0x10, 2], now)[0],
+            0x50
+        );
+        assert_eq!(
+            exchange(&mut server, &mut owner, 2, &download, now),
+            [0x7f, 0x34, 0x33]
+        );
+        unlock(&mut server, &mut owner, 2, now);
+        assert_eq!(
+            exchange(&mut server, &mut owner, 2, &[0x36, 1, 0], now),
+            [0x7f, 0x36, 0x24]
+        );
+        assert_eq!(
+            exchange(&mut server, &mut owner, 2, &[0x10, 1], now)[0],
+            0x50
+        );
+        assert_eq!((owner, server.security_level()), (None, 0));
+        assert_eq!(
+            exchange(&mut server, &mut owner, 3, &[0x10, 2], now)[0],
+            0x50
+        );
+        unlock(&mut server, &mut owner, 3, now);
+        now = AceInstant::from_micros(6_000_000);
+        tick_diagnostics(&mut server, now);
+        assert_eq!(server.security_level(), 0);
+        assert_eq!(
+            exchange(&mut server, &mut owner, 4, &[0x10, 2], now)[0],
+            0x50
+        );
+        assert_eq!(
+            exchange(&mut server, &mut owner, 4, &download, now),
+            [0x7f, 0x34, 0x33]
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn exclusive_staging_rejects_aliases_and_fifo_without_touching_confirmed_image() {
+        use std::{fs, os::unix::fs::symlink};
+        let directory = recovery_fixture("stage-alias");
+        let active = directory.join("active");
+        let bad = directory.join("download");
+        fs::write(&active, b"confirmed").unwrap();
+        symlink(&active, &bad).unwrap();
+        assert!(create_staged_download(&bad).is_err());
+        fs::remove_file(&bad).unwrap();
+        fs::hard_link(&active, &bad).unwrap();
+        assert!(create_staged_download(&bad).is_err());
+        fs::remove_file(&bad).unwrap();
+        nix::unistd::mkfifo(&bad, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        assert!(create_staged_download(&bad).is_err());
+
+        let (mut file, staging) = StagingPath::create(bad.to_str().unwrap()).unwrap();
+        file.write_all(b"some data").unwrap();
+        let path = staging.path.clone();
+        drop(TransferState {
+            transfer_file: Some(file),
+            staging: Some(staging),
+            ..Default::default()
+        });
+        assert!(!path.exists());
+        assert!(bad.exists());
+        assert_eq!(fs::read(&active).unwrap(), b"confirmed");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn request_download_frame_requires_exact_lengths_and_equal_widths() {
+        assert_eq!(validate_download_frame(&[0x34, 0]), Err(0x13));
+        assert_eq!(
+            validate_download_frame(&[0x34, 0, 0x22, 0, 0, 0]),
+            Err(0x13)
+        );
+        assert_eq!(
+            validate_download_frame(&[0x34, 0, 0x22, 0, 0, 0, 1, 0]),
+            Err(0x13)
+        );
+        assert_eq!(
+            validate_download_frame(&[0x34, 0, 0x21, 0, 0, 1]),
+            Err(0x31)
+        );
+        assert_eq!(
+            validate_download_frame(&[0x34, 0, 0x22, 0x12, 0x34, 0, 1]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_download_frame(&[0x34, 0, 0x44, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Ok(())
+        );
+    }
 
     fn recovery_fixture(name: &str) -> std::path::PathBuf {
         let directory =
@@ -1142,6 +1451,7 @@ mod test {
 
         let transfer = Arc::new(Mutex::new(TransferState {
             transfer_file: Some(File::open(std::env::current_exe().unwrap()).unwrap()),
+            staging: None,
             expected_size: 100,
             received_size: 40,
             target_slot: Some(AppSlot::V2),
@@ -1521,6 +1831,8 @@ mod test {
 
         assert_eq!(fs::metadata(&download_path).unwrap().len(), 400);
         assert_eq!(fs::read(&final_path).unwrap(), original);
+        assert!(create_staged_download(&download_path).is_err());
+        fs::remove_file(&download_path).unwrap();
 
         // Second attempt: start again.
         let mut file = create_staged_download(&download_path).unwrap();

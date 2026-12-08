@@ -59,7 +59,7 @@ impl Application {
             return self.0.try_wait().map(|status| status.is_some());
         }
         loop {
-            // PID 1 also collects orphaned descendants and the optional sshd.
+            // PID 1 also collects orphaned descendants.
             match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG))? {
                 WaitStatus::StillAlive => return Ok(false),
                 WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)
