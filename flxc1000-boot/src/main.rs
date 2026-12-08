@@ -210,24 +210,108 @@ fn validate_download_size(expected_size: usize, received_size: usize) -> Result<
     Ok(())
 }
 
+#[derive(Debug)]
+enum ChunkError {
+    SizeExceeded,
+    Write(std::io::Error),
+}
+
 fn write_transfer_chunk(
-    file: &mut File,
+    file: &mut impl Write,
     received_size: &mut usize,
     expected_size: usize,
     data: &[u8],
-) -> Result<(), BuiltinNrc> {
-    // Check that this chunk fits within the expected size
-    if data.len() > expected_size.saturating_sub(*received_size) {
-        return Err(BuiltinNrc::GeneralProgrammingFailure);
+) -> Result<(), ChunkError> {
+    let new_size = received_size
+        .checked_add(data.len())
+        .filter(|&size| size <= expected_size)
+        .ok_or(ChunkError::SizeExceeded)?;
+
+    file.write_all(data).map_err(ChunkError::Write)?;
+    *received_size = new_size;
+
+    Ok(())
+}
+
+const MAX_DOWNLOAD_SIZE: usize = 64 * 1024 * 1024;
+const MAX_BLOCK_LENGTH: u32 = 4095;
+
+fn decode_download_size(address: &[u8], size: &[u8], dfi: u8) -> Result<usize, BuiltinNrc> {
+    // Temporary workaround for the reversed ALFID nibbles in the pinned
+    // ACE server (ACE #13). Equal widths are decoded correctly either way.
+    if dfi != 0 || address.is_empty() || address.len() != size.len() {
+        return Err(BuiltinNrc::RequestOutOfRange);
     }
 
-    // Write the actual bytes into the file.
-    file.write_all(data)
-        .map_err(|_| BuiltinNrc::GeneralProgrammingFailure)?;
+    size.iter()
+        .try_fold(0usize, |value, &byte| {
+            value.checked_mul(256)?.checked_add(usize::from(byte))
+        })
+        .filter(|size| (1..=MAX_DOWNLOAD_SIZE).contains(size))
+        .ok_or(BuiltinNrc::RequestOutOfRange)
+}
 
-    // Only update the counter after a succesfull write
-    *received_size += data.len();
+fn app_partition_is_mounted(mountinfo: &str) -> bool {
+    let mut found = false;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = before.split_whitespace();
+        let root = fields.nth(3);
+        if fields.next() != Some("/app") {
+            continue;
+        }
+        let mut details = after.split_whitespace();
+        if found
+            || root != Some("/")
+            || !fields
+                .next()
+                .is_some_and(|options| options.split(',').any(|opt| opt == "rw"))
+            || details.next() != Some("ext4")
+            || details.next() != Some("/dev/mmcblk0p2")
+            || !details
+                .next()
+                .is_some_and(|options| options.split(',').any(|opt| opt == "rw"))
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
 
+fn check_download_capacity(expected_size: usize) -> Result<(), BuiltinNrc> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+        tracing::error!(%error, "Failed to inspect mounts before download");
+        BuiltinNrc::ConditionsNotCorrect
+    })?;
+    if !app_partition_is_mounted(&mountinfo) {
+        tracing::warn!("Expected writable application partition is not mounted at /app");
+        return Err(BuiltinNrc::ConditionsNotCorrect);
+    }
+
+    let stats = nix::sys::statvfs::statvfs("/app").map_err(|error| {
+        tracing::error!(%error, "Failed to read application partition capacity");
+        BuiltinNrc::ConditionsNotCorrect
+    })?;
+    // Use only currently available blocks; don't count on reclaiming any
+    // space from a staging file or either application binary.
+    validate_download_capacity(
+        expected_size,
+        u64::from(stats.blocks_available()),
+        u64::from(stats.fragment_size()),
+    )
+}
+
+fn validate_download_capacity(
+    expected_size: usize,
+    available_blocks: u64,
+    fragment_size: u64,
+) -> Result<(), BuiltinNrc> {
+    if expected_size as u128 > u128::from(available_blocks) * u128::from(fragment_size) {
+        return Err(BuiltinNrc::RequestOutOfRange);
+    }
     Ok(())
 }
 
@@ -348,14 +432,6 @@ struct BootHandler {
     transfer: Arc<Mutex<TransferState>>,
 }
 
-impl BootHandler {
-    fn reset_transfer_state(&mut self) {
-        self.transfer.lock().unwrap().reset();
-
-        self.shared.update_active.store(false, Ordering::Relaxed);
-    }
-}
-
 impl ServerHandler for BootHandler {
     type Error = BuiltinNrc;
 
@@ -399,24 +475,21 @@ impl ServerHandler for BootHandler {
 
     fn request_download(
         &mut self,
-        _memory_address: &[u8],
+        memory_address: &[u8],
         memory_size: &[u8],
-        _compression_method: u8,
+        compression_method: u8,
         _encrypting_method: u8,
         buf: &mut [u8],
     ) -> Result<usize, BuiltinNrc> {
         tracing::info!("RequestDownload: preparing update file");
 
-        let expected_size = memory_size
-            .iter()
-            .fold(0usize, |size, &byte| (size << 8) | byte as usize);
-
-        if expected_size == 0 {
-            return Err(BuiltinNrc::RequestOutOfRange);
+        if self.transfer.lock().unwrap().transfer_file.is_some() {
+            return Err(BuiltinNrc::ConditionsNotCorrect);
         }
 
-        // Discard an abandoned previous transfer
-        self.reset_transfer_state();
+        // Pinned ACE passes the full DFI byte in the compression argument.
+        let expected_size = decode_download_size(memory_address, memory_size, compression_method)?;
+        check_download_capacity(expected_size)?;
 
         let boot_state_contents = std::fs::read_to_string(BOOT_STATE_PATH).map_err(|e| {
             tracing::error!(error = %e, "Failed to read boot state");
@@ -429,16 +502,6 @@ impl ServerHandler for BootHandler {
 
         // Write to the temporary download file
         let target_path = target_slot.download_path();
-
-        let mut boot_state = boot_state;
-
-        clear_candidate(&mut boot_state, std::path::Path::new(BOOT_STATE_PATH)).map_err(|e| {
-            tracing::error!(
-                error = %e,
-                "Failed to clear previous candidate"
-            );
-            BuiltinNrc::GeneralProgrammingFailure
-        })?;
 
         tracing::info!(
             active = ?boot_state.active,
@@ -453,6 +516,12 @@ impl ServerHandler for BootHandler {
                 "Failed to create temporary download file"
             );
 
+            BuiltinNrc::GeneralProgrammingFailure
+        })?;
+
+        let mut boot_state = boot_state;
+        clear_candidate(&mut boot_state, std::path::Path::new(BOOT_STATE_PATH)).map_err(|e| {
+            tracing::error!(error = %e, "Failed to clear previous candidate");
             BuiltinNrc::GeneralProgrammingFailure
         })?;
 
@@ -471,10 +540,7 @@ impl ServerHandler for BootHandler {
         // lengthFormatIdentifier: 0x40 (4 bytes for maxNumberOfBlockLength)
         // maxNumberOfBlockLength: 0x00000FFF (4095 bytes)
         buf[0] = 0x40;
-        buf[1] = 0x00;
-        buf[2] = 0x00;
-        buf[3] = 0x0F;
-        buf[4] = 0xFF;
+        buf[1..5].copy_from_slice(&MAX_BLOCK_LENGTH.to_be_bytes());
         Ok(5)
     }
 
@@ -489,6 +555,10 @@ impl ServerHandler for BootHandler {
         // TransferData requires an active download.
         if transfer.transfer_file.is_none() {
             return Err(BuiltinNrc::RequestSequenceError);
+        }
+
+        if data.is_empty() || data.len() > MAX_BLOCK_LENGTH as usize - 2 {
+            return Err(BuiltinNrc::IncorrectMessageLengthOrInvalidFormat);
         }
 
         match validate_block_sequence(transfer.last_block_sequence, block_sequence_counter)? {
@@ -512,12 +582,21 @@ impl ServerHandler for BootHandler {
             .as_mut()
             .ok_or(BuiltinNrc::RequestSequenceError)?;
 
-        write_transfer_chunk(
+        match write_transfer_chunk(
             file,
             &mut transfer.received_size,
             transfer.expected_size,
             data,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(ChunkError::SizeExceeded) => return Err(BuiltinNrc::GeneralProgrammingFailure),
+            Err(ChunkError::Write(error)) => {
+                tracing::error!(%error, "Failed to write update block; aborting download");
+                transfer.reset();
+                self.shared.update_active.store(false, Ordering::Relaxed);
+                return Err(BuiltinNrc::GeneralProgrammingFailure);
+            }
+        }
 
         // Only advance the sequence after the write succeeds.
         transfer.last_block_sequence = Some(block_sequence_counter);
@@ -541,16 +620,15 @@ impl ServerHandler for BootHandler {
         let (file, target_slot, expected_size, received_size) = {
             let mut transfer = self.transfer.lock().unwrap();
 
-            let file = match transfer.transfer_file.take() {
-                Some(file) => file,
-                None => {
-                    transfer.reset();
-
-                    self.shared.update_active.store(false, Ordering::Relaxed);
-
-                    return Err(BuiltinNrc::RequestSequenceError);
-                }
-            };
+            if transfer.transfer_file.is_none()
+                || validate_download_size(transfer.expected_size, transfer.received_size).is_err()
+            {
+                return Err(BuiltinNrc::RequestSequenceError);
+            }
+            let file = transfer
+                .transfer_file
+                .take()
+                .ok_or(BuiltinNrc::RequestSequenceError)?;
 
             let target_slot = transfer.target_slot.take();
             let expected_size = transfer.expected_size;
@@ -564,15 +642,21 @@ impl ServerHandler for BootHandler {
             (file, target_slot, expected_size, received_size)
         };
 
-        // 2. Verify that the complete binary was received
-        if let Err(error) = validate_download_size(expected_size, received_size) {
+        // 2. Check the actual file length before the image can be published.
+        let actual_size = file
+            .metadata()
+            .map_err(|error| {
+                tracing::error!(%error, "Failed to inspect downloaded file");
+                BuiltinNrc::GeneralProgrammingFailure
+            })?
+            .len();
+        if actual_size != expected_size as u64 {
             tracing::error!(
-                expected = expected_size,
-                received = received_size,
-                "Transfer incomplete or invalid"
+                expected_size,
+                actual_size,
+                "Downloaded file has unexpected length"
             );
-
-            return Err(error);
+            return Err(BuiltinNrc::GeneralProgrammingFailure);
         }
 
         // 3. Sync the downloaded data to storage.
@@ -1032,6 +1116,160 @@ mod test {
     }
 
     #[test]
+    fn download_parameters_are_checked_before_staging() {
+        let address = [0; 4];
+        assert_eq!(decode_download_size(&address, &[0, 0, 0, 42], 0), Ok(42));
+        assert_eq!(decode_download_size(&[0x12, 0x34], &[0, 42], 0), Ok(42));
+        assert_eq!(
+            decode_download_size(&address, &[4, 0, 0, 0], 0),
+            Ok(MAX_DOWNLOAD_SIZE)
+        );
+
+        for (address, size, dfi) in [
+            (&address[..], &[0, 0, 0, 42][..], 0x01),
+            (&address[..], &[0, 0, 0, 42][..], 0x10),
+            (&address[..2], &[0, 0, 0, 42][..], 0),
+            (&[][..], &[][..], 0),
+            (&address[..], &[0; 4][..], 0),
+            (&address[..], &[4, 0, 0, 1][..], 0),
+            (&[0; 9][..], &[1, 0, 0, 0, 0, 0, 0, 0, 42][..], 0),
+        ] {
+            let (shared, transfer) = active_transfer_fixture();
+            transfer.lock().unwrap().reset();
+            shared.update_active.store(false, Ordering::Relaxed);
+            let mut handler = BootHandler { shared, transfer };
+            assert_eq!(
+                handler.request_download(address, size, dfi, 0, &mut [0; 5]),
+                Err(BuiltinNrc::RequestOutOfRange)
+            );
+            assert_transfer_reset(&handler.transfer);
+        }
+    }
+
+    #[test]
+    fn download_requires_expected_writable_partition_and_available_space() {
+        let mount = "36 25 179:2 / /app rw,relatime - ext4 /dev/mmcblk0p2 rw\n";
+        assert!(app_partition_is_mounted(mount));
+        assert!(!app_partition_is_mounted(""));
+        assert!(!app_partition_is_mounted(
+            &mount.replace("mmcblk0p2", "mmcblk0p3")
+        ));
+        assert!(!app_partition_is_mounted(&mount.replace("rw", "ro")));
+        assert!(!app_partition_is_mounted(&mount.repeat(2)));
+        assert_eq!(validate_download_capacity(4096, 1, 4096), Ok(()));
+        assert_eq!(
+            validate_download_capacity(4097, 1, 4096),
+            Err(BuiltinNrc::RequestOutOfRange)
+        );
+    }
+
+    #[test]
+    fn rejected_transfer_requests_preserve_active_download() {
+        let (shared, transfer) = active_transfer_fixture();
+        let mut handler = BootHandler { shared, transfer };
+        assert_eq!(
+            handler.request_download(&[0; 4], &[0, 0, 0, 1], 0, 0, &mut [0; 5]),
+            Err(BuiltinNrc::ConditionsNotCorrect)
+        );
+        assert_eq!(
+            handler.transfer_data(1, &[], &mut []),
+            Err(BuiltinNrc::IncorrectMessageLengthOrInvalidFormat)
+        );
+        assert_eq!(
+            handler.transfer_data(2, &[0; MAX_BLOCK_LENGTH as usize - 1], &mut []),
+            Err(BuiltinNrc::IncorrectMessageLengthOrInvalidFormat)
+        );
+        assert_eq!(
+            handler.transfer_data(2, &[0; 61], &mut []),
+            Err(BuiltinNrc::GeneralProgrammingFailure)
+        );
+        assert_eq!(
+            handler.request_transfer_exit(&[], &mut []),
+            Err(BuiltinNrc::RequestSequenceError)
+        );
+        assert_eq!(handler.transfer_data(1, &[0], &mut []), Ok(0));
+
+        let state = handler.transfer.lock().unwrap();
+        assert!(state.transfer_file.is_some());
+        assert_eq!(state.expected_size, 100);
+        assert_eq!(state.received_size, 40);
+        assert_eq!(state.last_block_sequence, Some(1));
+        assert_eq!(state.owner_connection_id, Some(TEST_TRANSFER_OWNER));
+        assert_eq!(state.target_slot, Some(AppSlot::V2));
+        assert!(handler.shared.update_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn write_failure_aborts_download_and_prevents_exit() {
+        // The fixture uses a read-only file, so a valid new block fails at write_all.
+        let (shared, transfer) = active_transfer_fixture();
+        let mut handler = BootHandler { shared, transfer };
+        assert_eq!(
+            handler.transfer_data(2, &[0; 60], &mut []),
+            Err(BuiltinNrc::GeneralProgrammingFailure)
+        );
+        assert_transfer_reset(&handler.transfer);
+        assert!(!handler.shared.update_active.load(Ordering::Relaxed));
+        assert_eq!(
+            handler.request_transfer_exit(&[], &mut []),
+            Err(BuiltinNrc::RequestSequenceError)
+        );
+    }
+
+    #[test]
+    fn partial_write_does_not_count_as_received() {
+        struct PartialWriter(Vec<u8>);
+        impl Write for PartialWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    self.0.push(data[0]);
+                    Ok(1)
+                } else {
+                    Err(std::io::Error::other("injected write failure"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = PartialWriter(Vec::new());
+        let mut received = 40;
+        assert!(matches!(
+            write_transfer_chunk(&mut writer, &mut received, 100, &[1, 2]),
+            Err(ChunkError::Write(_))
+        ));
+        assert_eq!(writer.0, [1]);
+        assert_eq!(received, 40);
+    }
+
+    #[test]
+    fn exit_rejects_file_length_mismatch_even_when_counter_matches() {
+        let (shared, transfer) = active_transfer_fixture();
+        {
+            let mut state = transfer.lock().unwrap();
+            assert_ne!(
+                state
+                    .transfer_file
+                    .as_ref()
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .len(),
+                100
+            );
+            state.received_size = state.expected_size;
+        }
+        let mut handler = BootHandler { shared, transfer };
+        assert_eq!(
+            handler.request_transfer_exit(&[], &mut []),
+            Err(BuiltinNrc::GeneralProgrammingFailure)
+        );
+        assert_transfer_reset(&handler.transfer);
+        assert!(!handler.shared.update_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn test_complete_download() {
         let expected_size = 1000;
         let received_size = 1000;
@@ -1346,6 +1584,8 @@ mod test {
         assert_eq!(exchange(&[0x27, 3])[0], 0x67);
         assert_eq!(exchange(&[0x27, 4, 0, 0, 0, 0])[0], 0x67);
         assert_eq!(exchange(&[0x34, 0, 0x11, 0, 0]), [0x7f, 0x34, 0x31]);
+        assert_eq!(exchange(&[0x34, 1, 0x11, 0, 1]), [0x7f, 0x34, 0x31]);
+        assert_eq!(exchange(&[0x34, 0, 0x21, 0, 0, 1]), [0x7f, 0x34, 0x31]);
         assert_eq!(exchange(&[0x36, 1, 0]), [0x7f, 0x36, 0x24]);
         assert_eq!(exchange(&[0x37]), [0x7f, 0x37, 0x24]);
     }
