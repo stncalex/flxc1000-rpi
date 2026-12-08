@@ -38,8 +38,10 @@ fn rgb(r: u8, g: u8, b: u8) -> [u8; 4] {
 
 pub fn spawn_status_task(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let mut last_pulse_request = 0u64;
+
         while !shared.rgb_shutdown.load(Ordering::SeqCst) {
-            match run(Arc::clone(&shared)) {
+            match run(Arc::clone(&shared), &mut last_pulse_request) {
                 Ok(()) => break,
                 Err(e) => {
                     shared.set_last_error(format!("RGB: {e}"));
@@ -59,7 +61,22 @@ pub fn spawn_status_task(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
     })
 }
 
-fn run(shared: Arc<SharedState>) -> Result<(), String> {
+fn render_and_acknowledge(
+    render: impl FnOnce() -> Result<(), String>,
+    last_pulse_request: &mut u64,
+    pulse_request: u64,
+    new_pulse_request: bool,
+) -> Result<(), String> {
+    render()?;
+
+    if new_pulse_request {
+        *last_pulse_request = pulse_request;
+    }
+
+    Ok(())
+}
+
+fn run(shared: Arc<SharedState>, last_pulse_request: &mut u64) -> Result<(), String> {
     let mut controller = ControllerBuilder::new()
         .freq(800_000)
         .dma(10)
@@ -88,7 +105,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
         .build()
         .map_err(|e| format!("Failed to initialize RGB LEDs: {e:?}"))?;
 
-    render_boot_blink(&mut controller)?;
+    render_boot_blink(&mut controller, &shared, *last_pulse_request)?;
 
     let mut animation_position: usize = 0;
     let mut displayed_position: usize = 0;
@@ -98,7 +115,6 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
     let mut last_self_test_active: Option<bool> = None;
 
     // Track requests to flash LED 1
-    let mut last_pulse_request = shared.led_pulse_requests.load(Ordering::Relaxed);
     let mut pulse_until: Option<std::time::Instant> = None;
     let mut last_pulse_active = false;
 
@@ -125,8 +141,10 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
         // Check whether a new LED pulse was requested.
         let pulse_request = shared.led_pulse_requests.load(Ordering::Relaxed);
 
-        if pulse_request != last_pulse_request {
-            last_pulse_request = pulse_request;
+        let new_pulse_request =
+            pulse_request != *last_pulse_request && !self_test_active && connected;
+
+        if new_pulse_request {
             pulse_until = Some(now + Duration::from_millis(LED_PULSE_DURATION_MS));
         }
 
@@ -158,7 +176,7 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
 
         let advance_animation = state_changed || (connected && !self_test_active && animation_due);
 
-        if advance_animation || mask_changed || pulse_changed {
+        if advance_animation || mask_changed || pulse_changed || new_pulse_request {
             if self_test_active {
                 // SelfTest takes priority over normal animations.
                 render_self_test_main(&mut controller, mask);
@@ -198,9 +216,16 @@ fn run(shared: Arc<SharedState>) -> Result<(), String> {
             last_pulse_active = pulse_active;
 
             // Send both channels to the physical LEDs.
-            controller
-                .render()
-                .map_err(|e| format!("Failed to render RGB LEDs: {e:?}"))?;
+            render_and_acknowledge(
+                || {
+                    controller
+                        .render()
+                        .map_err(|e| format!("Failed to render RGB LEDs: {e:?}"))
+                },
+                last_pulse_request,
+                pulse_request,
+                new_pulse_request,
+            )?;
         }
 
         thread::sleep(Duration::from_millis(RGB_REFRESH_MS));
@@ -273,24 +298,37 @@ fn render_self_test_bar(controller: &mut rs_ws281x::Controller, mask: u32) {
     }
 }
 
-fn render_boot_blink(controller: &mut rs_ws281x::Controller) -> Result<(), String> {
-    for _ in 0..2 {
-        render_self_test_main(controller, 0x00FF_FFFF);
+fn should_interrupt_boot_blink(shared: &SharedState, last_pulse_request: u64) -> bool {
+    shared.rgb_shutdown.load(Ordering::SeqCst)
+        || shared.routine_status.load(Ordering::SeqCst) == super::ROUTINE_RUNNING
+        || shared.led_pulse_requests.load(Ordering::Relaxed) != last_pulse_request
+}
+
+fn render_boot_blink(
+    controller: &mut rs_ws281x::Controller,
+    shared: &SharedState,
+    last_pulse_request: u64,
+) -> Result<(), String> {
+    for mask in [0x00FF_FFFF, 0, 0x00FF_FFFF, 0] {
+        if should_interrupt_boot_blink(shared, last_pulse_request) {
+            return Ok(());
+        }
+
+        render_self_test_main(controller, mask);
 
         controller
             .render()
             .map_err(|e| format!("Failed to render boot blink: {e:?}"))?;
 
-        thread::sleep(Duration::from_millis(150));
+        for _ in 0..15 {
+            if should_interrupt_boot_blink(shared, last_pulse_request) {
+                return Ok(());
+            }
 
-        render_self_test_main(controller, 0);
-
-        controller
-            .render()
-            .map_err(|e| format!("Failed to render boot blink: {e:?}"))?;
-
-        thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(RGB_REFRESH_MS));
+        }
     }
+
     Ok(())
 }
 
@@ -305,5 +343,109 @@ fn render_self_test_main(controller: &mut rs_ws281x::Controller, mask: u32) {
         } else {
             rgb(0, 0, 0)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_handler;
+
+    #[test]
+    fn boot_blink_continues_without_diagnostics() {
+        let handler = test_handler();
+
+        assert!(!should_interrupt_boot_blink(&handler.shared, 0,));
+    }
+
+    #[test]
+    fn boot_blink_yields_to_self_test() {
+        let handler = test_handler();
+
+        handler
+            .shared
+            .routine_status
+            .store(crate::ROUTINE_RUNNING, Ordering::SeqCst);
+
+        assert!(should_interrupt_boot_blink(&handler.shared, 0,));
+    }
+
+    #[test]
+    fn boot_blink_yields_to_pending_pulse() {
+        let handler = test_handler();
+
+        handler
+            .shared
+            .led_pulse_requests
+            .fetch_add(1, Ordering::Relaxed);
+
+        assert!(should_interrupt_boot_blink(&handler.shared, 0,));
+
+        assert!(!should_interrupt_boot_blink(&handler.shared, 1,));
+    }
+
+    #[test]
+    fn boot_blink_yields_to_shutdown() {
+        let handler = test_handler();
+
+        handler.shared.rgb_shutdown.store(true, Ordering::SeqCst);
+
+        assert!(should_interrupt_boot_blink(&handler.shared, 0,));
+    }
+
+    #[test]
+    fn boot_blink_yields_to_pulse_after_retry() {
+        let handler = test_handler();
+        let last_pulse_request = 3;
+
+        handler
+            .shared
+            .led_pulse_requests
+            .store(4, Ordering::Relaxed);
+
+        assert!(should_interrupt_boot_blink(
+            &handler.shared,
+            last_pulse_request,
+        ));
+    }
+
+    #[test]
+    fn succesful_render_acknowledges_pulse() {
+        let mut last_pulse_request = 0;
+
+        let result = render_and_acknowledge(|| Ok(()), &mut last_pulse_request, 1, true);
+
+        assert!(result.is_ok());
+        assert_eq!(last_pulse_request, 1);
+    }
+
+    #[test]
+    fn failed_render_preserves_pending_pulse() {
+        let mut last_pulse_request = 0;
+
+        let result = render_and_acknowledge(
+            || Err("Simulated rendering failure".to_string()),
+            &mut last_pulse_request,
+            1,
+            true,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(last_pulse_request, 0);
+
+        // Simulate a successful rendering attempt after recovery.
+        let result = render_and_acknowledge(|| Ok(()), &mut last_pulse_request, 1, true);
+
+        assert!(result.is_ok());
+        assert_eq!(last_pulse_request, 1);
+    }
+
+    #[test]
+    fn deferred_pulse_is_not_acknowledged() {
+        let mut last_pulse_request = 0;
+
+        let result = render_and_acknowledge(|| Ok(()), &mut last_pulse_request, 1, false);
+        assert!(result.is_ok());
+        assert_eq!(last_pulse_request, 0);
     }
 }

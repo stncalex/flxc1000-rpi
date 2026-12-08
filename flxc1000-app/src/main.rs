@@ -807,7 +807,7 @@ async fn monitor_ethernet(shared: Arc<SharedState>, iface: String) {
 mod tests {
     use super::*;
 
-    fn test_handler() -> AppHandler {
+    pub(crate) fn test_handler() -> AppHandler {
         AppHandler {
             shared: Arc::new(SharedState {
                 pending_reset: AtomicU8::new(RESET_NONE),
