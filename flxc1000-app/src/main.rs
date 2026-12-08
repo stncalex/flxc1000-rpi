@@ -27,9 +27,12 @@ use ace_server::server::UdsServer;
 use ace_sim::clock::Instant as AceInstant;
 use ace_sim::io::{InboundFrame, NodeAddress};
 
-use flxc1000_boot_state::{set_boot_mode, write_atomically, BOOT_STATE_PATH};
+use flxc1000_boot_state::{
+    set_boot_mode, write_atomically, BOOT_STATE_PATH, SUPERVISED_ENV, TRIAL_COMMITTED, TRIAL_ENV,
+    TRIAL_READY,
+};
 
-use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
+use flxc1000_doip::server::{configure_network, get_mac_address, DoipConfig, DoipServer};
 use flxc1000_doip::DoipEvent;
 
 const ECU_ADDRESS: u16 = 0x1000;
@@ -447,6 +450,10 @@ fn app_server_config() -> DiagnosticConfig {
 // ---------------------------------------------------------------------------
 
 fn do_hard_reset() -> ! {
+    if std::env::var_os(SUPERVISED_ENV).is_some() {
+        // PID 1 consumes the already-persisted bootloader request after reaping us.
+        process::exit(0);
+    }
     let c_path = CString::new("/init").expect("invalid path");
     let argv = [c_path.clone()];
     let env: Vec<CString> = vec![
@@ -460,6 +467,23 @@ fn do_hard_reset() -> ! {
             process::exit(1);
         }
     }
+}
+
+fn confirm_trial() -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+
+    if std::env::var_os(TRIAL_ENV).is_some() {
+        // Init supplies a private, bidirectional socket as stdin for this attempt.
+        let mut channel = unsafe { fs::File::from_raw_fd(nix::unistd::dup(0)?) };
+        channel.write_all(&[TRIAL_READY])?;
+        let mut reply = [0];
+        channel.read_exact(&mut reply)?;
+        if reply != [TRIAL_COMMITTED] {
+            return Err(std::io::Error::other("trial was not committed"));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +533,9 @@ async fn main() {
     );
 
     // Bring up networking via /etc/network/interfaces (static link-local, carrier-independent)
-    configure_network().await;
+    configure_network()
+        .await
+        .expect("Failed to configure networking");
 
     let mac = get_mac_address();
     tracing::info!(
@@ -527,7 +553,17 @@ async fn main() {
     let mut uds_rx = doip.run().await.expect("Failed to start DoIP server");
 
     let gpio = rppal::gpio::Gpio::new().ok();
-    if gpio.is_none() {
+    if let Some(gpio) = &gpio {
+        for pin in LED_PINS {
+            // Verify that the GPIO used by the diagnostic routines is accessible.
+            // The routines acquire their own handles when needed.
+            drop(
+                gpio.get(pin)
+                    .expect("Failed to acquire LED GPIO")
+                    .into_output_low(),
+            );
+        }
+    } else {
         tracing::warn!("GPIO not available — GPIO features will be simulated only");
     }
 
@@ -569,6 +605,9 @@ async fn main() {
 
     diagnostic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Do not handle ECUReset (or any UDS request) before init has committed the
+    // trial. This serializes the two BootState writers without a persistent lock.
+    confirm_trial().expect("Failed to confirm trial to init");
     tracing::info!("App ECU ready, waiting for diagnostic requests");
 
     loop {
@@ -669,61 +708,6 @@ async fn main() {
             do_hard_reset();
         }
     }
-}
-
-async fn configure_network() {
-    // Wait for USB-Ethernet to enumerate (RPi3 B+ LAN7515 takes a few seconds)
-    let iface = wait_for_eth_interface().await;
-
-    // Equivalent to busybox ifup with /etc/network/interfaces "auto eth0 / static":
-    //   ip link set <iface> up
-    //   ip addr add <addr>/<mask> dev <iface>
-    // The interface comes up immediately, carrier-independent.
-    let steps: &[&[&str]] = &[
-        &["link", "set", &iface, "up"],
-        &["addr", "add", "169.254.16.1/16", "dev", &iface],
-    ];
-
-    for args in steps {
-        match tokio::process::Command::new("ip")
-            .args(*args)
-            .output()
-            .await
-        {
-            Ok(output) if !output.status.success() => {
-                tracing::warn!(
-                    "ip {:?}: {}",
-                    args,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-            Err(e) => tracing::error!("ip {:?}: {}", args, e),
-            _ => {}
-        }
-    }
-
-    tracing::info!("Network configured: 169.254.16.1/16 on {}", iface);
-}
-
-/// Wait up to 10 s for a non-loopback network interface in /sys/class/net.
-async fn wait_for_eth_interface() -> String {
-    for attempt in 0..20 {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name != "lo" {
-                    tracing::info!("Found network interface: {} (attempt {})", name, attempt);
-                    return name;
-                }
-            }
-        }
-        if attempt == 0 {
-            tracing::info!("Waiting for network interface to appear...");
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    tracing::warn!("No network interface found after 10s, defaulting to eth0");
-    "eth0".to_string()
 }
 
 #[cfg(test)]

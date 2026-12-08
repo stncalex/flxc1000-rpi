@@ -108,7 +108,23 @@ done
 echo "==> Assembling initramfs"
 STAGING="${OUTPUT_DIR}/.initramfs-staging"
 rm -rf "${STAGING}"
-mkdir -p "${STAGING}"/{boot,app,data,proc,sys,dev,tmp}
+mkdir -p "${STAGING}"/{boot,app,data,proc,sys,dev,tmp,bin,sbin}
+
+# The guest uses the same carrier-independent `ip` setup as the Pi image.
+# An existing static AArch64 BusyBox can be supplied for offline builds.
+BUSYBOX="${QEMU_BUSYBOX:-${OUTPUT_DIR}/busybox-aarch64}"
+if [ ! -s "${BUSYBOX}" ]; then
+    if [ -n "${QEMU_BUSYBOX:-}" ] || ! command -v docker &>/dev/null; then
+        echo "ERROR: Set QEMU_BUSYBOX to a static AArch64 BusyBox with the ip applet."
+        exit 1
+    fi
+    docker run --rm --platform linux/arm64 alpine:latest sh -ec \
+        'apk add --no-cache busybox-static >&2; cat /bin/busybox.static' \
+        > "${BUSYBOX}.tmp"
+    mv "${BUSYBOX}.tmp" "${BUSYBOX}"
+fi
+install -m 755 "${BUSYBOX}" "${STAGING}/bin/busybox"
+ln -s ../bin/busybox "${STAGING}/sbin/ip"
 
 install -m 755 "${TARGET_DIR}/flxc1000-init" "${STAGING}/init"
 install -m 755 "${TARGET_DIR}/flxc1000-boot" "${STAGING}/boot/flxc1000-boot"

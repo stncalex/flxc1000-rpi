@@ -80,6 +80,7 @@ fi
 cat > "${ROOTPATH}/data/boot_state" <<EOF
 active=V1
 candidate=none
+trial_attempts=0
 mode=application
 last_update=unknown
 rollback_reason=none

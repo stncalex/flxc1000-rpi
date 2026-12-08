@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const BOOT_STATE_PATH: &str = "/data/boot_state";
 pub const APP_V1_BINARY: &str = "/app/flxc1000-app-v1";
 pub const APP_V2_BINARY: &str = "/app/flxc1000-app-v2";
+pub const SUPERVISED_ENV: &str = "FLXC1000_SUPERVISED";
+pub const TRIAL_ENV: &str = "FLXC1000_TRIAL";
+pub const TRIAL_READY: u8 = b'R';
+pub const TRIAL_COMMITTED: u8 = b'C';
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -71,12 +75,16 @@ pub enum RollbackReason {
     None,
     MissingBinary,
     StartupFailed,
+    TrialInterrupted,
+    ReadinessTimeout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootState {
     pub active: AppSlot,
     pub candidate: Option<AppSlot>,
+    /// One attempt is allowed. A persisted `true` on entry means it was interrupted.
+    pub trial_started: bool,
     pub bootloader_requested: bool,
     pub last_update: UpdateStatus,
     pub rollback_reason: RollbackReason,
@@ -87,6 +95,7 @@ impl BootState {
         Self {
             active: AppSlot::V1,
             candidate: None,
+            trial_started: false,
             bootloader_requested: false,
             last_update: UpdateStatus::Unknown,
             rollback_reason: RollbackReason::None,
@@ -101,6 +110,7 @@ impl BootState {
         let mut bootloader_requested: Option<bool> = None;
         let mut last_update: Option<UpdateStatus> = None;
         let mut rollback_reason: Option<RollbackReason> = None;
+        let mut trial_started = None;
 
         for line in contents.lines() {
             if let Some(value) = line.strip_prefix("active=") {
@@ -120,6 +130,15 @@ impl BootState {
                     "V1" => Some(AppSlot::V1),
                     "V2" => Some(AppSlot::V2),
                     _ => return Err(invalid("invalid candidate slot")),
+                });
+            } else if let Some(value) = line.strip_prefix("trial_attempts=") {
+                if trial_started.is_some() {
+                    return Err(invalid("duplicate trial attempts"));
+                }
+                trial_started = Some(match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(invalid("invalid trial attempts")),
                 });
             } else if let Some(value) = line.strip_prefix("mode=") {
                 if bootloader_requested.is_some() {
@@ -151,6 +170,8 @@ impl BootState {
                     "none" => RollbackReason::None,
                     "missing_binary" => RollbackReason::MissingBinary,
                     "startup_failed" => RollbackReason::StartupFailed,
+                    "trial_interrupted" => RollbackReason::TrialInterrupted,
+                    "readiness_timeout" => RollbackReason::ReadinessTimeout,
                     _ => return Err(invalid("invalid rollback reason")),
                 });
             }
@@ -164,10 +185,15 @@ impl BootState {
         if candidate == Some(active) {
             return Err(invalid("candidate matches active slot"));
         }
+        let trial_started = trial_started.unwrap_or(false);
+        if trial_started && candidate.is_none() {
+            return Err(invalid("trial without candidate"));
+        }
 
         Ok(Self {
             active,
             candidate,
+            trial_started,
             bootloader_requested,
             last_update: last_update.unwrap_or(UpdateStatus::Unknown),
             rollback_reason: rollback_reason.unwrap_or(RollbackReason::None),
@@ -196,16 +222,27 @@ impl BootState {
             RollbackReason::None => "none",
             RollbackReason::MissingBinary => "missing_binary",
             RollbackReason::StartupFailed => "startup_failed",
+            RollbackReason::TrialInterrupted => "trial_interrupted",
+            RollbackReason::ReadinessTimeout => "readiness_timeout",
         };
 
-        format!(
+        let mut text = format!(
             "active={}\ncandidate={}\nmode={}\nlast_update={}\nrollback_reason={}\n",
             self.active.as_str(),
             candidate,
             mode,
             last_update,
             rollback_reason,
-        )
+        );
+        if self.trial_started {
+            text.push_str("trial_attempts=1\n");
+        }
+        text
+    }
+
+    pub fn replace_candidate(&mut self, candidate: Option<AppSlot>) {
+        self.candidate = candidate;
+        self.trial_started = false;
     }
 
     pub fn read_from_path(path: &Path) -> std::io::Result<Self> {
@@ -309,6 +346,50 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trial_round_trip_mode_change_and_replacement() {
+        let directory = create_test_directory();
+        let path = directory.join("boot_state");
+        let original = "active=V1\ncandidate=V2\nmode=application\nlast_update=rollback\nrollback_reason=trial_interrupted\ntrial_attempts=1\n";
+        let mut state = BootState::parse(original).unwrap();
+        assert!(state.trial_started);
+        state.write_to_path(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(BootState::read_from_path(&path).unwrap(), state);
+        state.bootloader_requested = true;
+        assert_eq!(
+            BootState::parse(&set_boot_mode(original, true).unwrap()).unwrap(),
+            state
+        );
+        state.replace_candidate(Some(AppSlot::V2));
+        assert!(!state.trial_started);
+        assert_eq!(state.rollback_reason, RollbackReason::TrialInterrupted);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_and_inconsistent_trial_markers() {
+        let base = "active=V1\ncandidate=V2\nmode=application\n";
+        for field in [
+            "trial_attempts=2",
+            "trial_attempts=-1",
+            "trial_attempts=",
+            "trial_attempts=0\ntrial_attempts=1",
+        ] {
+            assert!(BootState::parse(&format!("{base}{field}\n")).is_err());
+        }
+        for candidate in ["V1", "none"] {
+            assert!(BootState::parse(&format!(
+                "active=V1\ncandidate={candidate}\nmode=application\ntrial_attempts=1\n"
+            ))
+            .is_err());
+        }
+        assert!(
+            !BootState::parse(&format!("{base}trial_attempts=0\n"))
+                .unwrap()
+                .trial_started
+        );
+    }
     use super::*;
 
     fn create_test_directory() -> std::path::PathBuf {
@@ -477,6 +558,7 @@ mod tests {
         let state = BootState {
             active: AppSlot::V2,
             candidate: Some(AppSlot::V1),
+            trial_started: false,
             bootloader_requested: true,
             last_update: UpdateStatus::Rollback,
             rollback_reason: RollbackReason::StartupFailed,
@@ -493,6 +575,7 @@ mod tests {
         let original = BootState {
             active: AppSlot::V2,
             candidate: Some(AppSlot::V1),
+            trial_started: false,
             bootloader_requested: false,
             last_update: UpdateStatus::Rollback,
             rollback_reason: RollbackReason::MissingBinary,
@@ -528,6 +611,7 @@ mod tests {
         let original = BootState {
             active: AppSlot::V2,
             candidate: Some(AppSlot::V1),
+            trial_started: false,
             bootloader_requested: false,
             last_update: UpdateStatus::Rollback,
             rollback_reason: RollbackReason::StartupFailed,
@@ -587,6 +671,7 @@ mod tests {
         let original = BootState {
             active: AppSlot::V2,
             candidate: Some(AppSlot::V1),
+            trial_started: false,
             bootloader_requested: false,
             last_update: UpdateStatus::Rollback,
             rollback_reason: RollbackReason::StartupFailed,

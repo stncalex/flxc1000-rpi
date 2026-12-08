@@ -252,7 +252,7 @@ run_system_mode() {
         -kernel "${kernel}" \
         -initrd "${initrd}" \
         -append "console=ttyAMA0 rdinit=/init" \
-        -netdev user,id=net0,hostfwd=tcp::13400-:13400,hostfwd=udp::13400-:13400 \
+        -netdev user,id=net0,net=169.254.0.0/16,hostfwd=tcp::13400-169.254.16.1:13400,hostfwd=udp::13400-169.254.16.1:13400 \
         -device virtio-net-pci,netdev=net0
 }
 

@@ -27,14 +27,14 @@ custom async networking layer.
 ┌──────────────────────────────────────────────────────┐
 │  SD Card                                             │
 │  P1 (boot/FAT32)  kernel + initramfs (CPIO+LZ4)      │
-│  P2 (app/ext4)    flxc1000-app binary                │
+│  P2 (app/ext4)    flxc1000-app-v1 / flxc1000-app-v2  │
 │  P3 (data/ext4)   boot_state, persistent storage     │
 └──────────────────────────────────────────────────────┘
 
 Boot sequence:
   kernel → initramfs → /init (flxc1000-init)
-    ├─ boot_state == "app_valid"  →  exec /app/flxc1000-app
-    └─ otherwise                  →  exec /boot/flxc1000-boot
+    ├─ confirmed slot / pending update → supervise application as a child
+    └─ requested bootloader / recovery → exec /boot/flxc1000-boot
 ```
 
 | Binary | Role | UDS Services |
@@ -44,6 +44,52 @@ Boot sequence:
 | `flxc1000-app` | Application variant — diagnostics, GPIO | 0x10, 0x11, 0x14, 0x19, 0x22, 0x2E, 0x31, 0x3E |
 
 DoIP listens on **UDP+TCP port 13400**, ECU logical address **0x1000**.
+Both variants configure `169.254.16.1/16` on the first discovered non-loopback
+interface without waiting for carrier.
+
+### Updates, trial startup and recovery
+
+The bootloader requires the programming session and SecurityAccess for an upload.
+It checks the supported download format, request size, available storage, transfer
+block bounds and sequence, and received and on-disk lengths. It publishes only to
+the inactive slot and records the image as a candidate. **There is no cryptographic
+authenticity or integrity verification** (no signature or digest). The trial is a
+startup check, not an image security check. An uploaded program runs with root privileges.
+
+Init persists one trial attempt before spawning the candidate. The same process
+must report ready within 20 seconds, after static network setup, TCP and UDP DoIP
+bind, UDS initialization, and startup GPIO checks when the GPIO controller is
+available. Missing GPIO support retains the simulated LED mode. The private
+readiness channel is specific to that process and attempt. The app does not
+process UDS requests until init has persisted promotion and acknowledged it.
+Candidate images built without WP5 readiness support will not promote; formerly
+confirmed applications can still start. An interrupted or failed trial retains
+the prior active slot and clears the candidate with a rollback reason. No trial
+overwrites the prior binary. If a confirmed app exits, init enters the bootloader
+without changing the confirmed slot; later cold boots still select that slot.
+This does not detect hangs after readiness or automatically roll back runtime failures.
+
+Recovery policy:
+
+- Valid A/B state is retained. `app_valid` and `boot_requested` can still migrate
+  a lone legacy binary to V1 or resume an interrupted migration. With missing or
+  empty state and one unambiguous executable A/B slot, init can reconstruct state.
+- If no application can start, init enters the networked bootloader. With validated
+  writable `/app` and `/data`, a normal secured download can replace the inactive
+  slot of a valid state, even if its active binary is unusable. If state is missing
+  or invalid and **all application paths are vacant**, a secured download can
+  bootstrap a state and install a candidate in V2. In that case V1 is an empty
+  reservation, with no working fallback until the first candidate is confirmed.
+  Nonempty invalid state is archived as `/data/boot_state.recovery-backup` first.
+- If state is invalid and an existing binary prevents safe slot selection, repair
+  the state offline after identifying the intended active slot. Unreadable state,
+  unavailable/read-only partitions, or a conflicting recovery backup also require
+  manual repair. DoIP may be reachable in these cases, but download will be refused.
+
+For QEMU system mode, the initramfs includes the BusyBox `ip` applet. Use
+`QEMU_BUSYBOX` to supply a static AArch64 BusyBox when building offline. The
+system smoke image does not provide the Pi's MMC partitions, so it can exercise
+bootloader discovery but cannot accept a software update.
 
 ## Prerequisites
 
@@ -175,8 +221,8 @@ Output in `output/images/`:
 ../flxc1000-rpi/scripts/flash-sdcard.sh /dev/sdX
 ```
 
-The script writes the base image, installs `flxc1000-app` onto partition 2,
-and sets `boot_state=app_valid` on partition 3.
+The image includes `flxc1000-app-v1` on partition 2 and its initial A/B state
+on partition 3.
 
 ### 5. Boot the RPi4
 
