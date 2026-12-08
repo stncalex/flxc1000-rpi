@@ -56,19 +56,29 @@ impl DoipServer {
     /// Run the DoIP server. Returns a channel receiver for incoming UDS requests.
     /// Each UDS request contains a response channel to send the reply back.
     pub async fn run(self) -> Result<mpsc::Receiver<DoipEvent>, Box<dyn std::error::Error>> {
+        self.run_at("0.0.0.0:13400").await
+    }
+
+    async fn run_at(
+        self,
+        address: &str,
+    ) -> Result<mpsc::Receiver<DoipEvent>, Box<dyn std::error::Error>> {
+        let socket = UdpSocket::bind(address).await?;
+        socket.set_broadcast(true)?;
+        let listener = TcpListener::bind(address).await?;
+        tracing::info!(address, "DoIP TCP and UDP sockets bound");
         let (uds_tx, uds_rx) = mpsc::channel::<DoipEvent>(32);
 
         let config = self.config.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_udp_server(&config).await {
+            if let Err(e) = run_udp_server(&config, socket).await {
                 tracing::error!("UDP server error: {}", e);
             }
         });
 
         let config = self.config.clone();
-        let tx = uds_tx.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_tcp_server(&config, tx).await {
+            if let Err(e) = run_tcp_server(&config, uds_tx, listener).await {
                 tracing::error!("TCP server error: {}", e);
             }
         });
@@ -77,11 +87,10 @@ impl DoipServer {
     }
 }
 
-async fn run_udp_server(config: &DoipConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let socket = UdpSocket::bind("0.0.0.0:13400").await?;
-    socket.set_broadcast(true)?;
-    tracing::info!("DoIP UDP server listening on 0.0.0.0:13400");
-
+async fn run_udp_server(
+    config: &DoipConfig,
+    socket: UdpSocket,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut buf = [0u8; 1024];
 
     loop {
@@ -126,13 +135,37 @@ async fn run_udp_server(config: &DoipConfig) -> Result<(), Box<dyn std::error::E
     }
 }
 
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn server() -> DoipServer {
+        DoipServer::new(DoipConfig::new(0x1000, b"FLXC1000TEST00001"))
+    }
+
+    #[tokio::test]
+    async fn startup_returns_udp_bind_error() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(server()
+            .run_at(&occupied.local_addr().unwrap().to_string())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_returns_tcp_bind_error_without_leaking_udp_socket() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        assert!(server().run_at(&addr.to_string()).await.is_err());
+        UdpSocket::bind(addr).await.unwrap();
+    }
+}
+
 async fn run_tcp_server(
     config: &DoipConfig,
     uds_tx: mpsc::Sender<DoipEvent>,
+    listener: TcpListener,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("0.0.0.0:13400").await?;
-    tracing::info!("DoIP TCP server listening on 0.0.0.0:13400");
-
     loop {
         let (stream, peer) = listener.accept().await?;
         tracing::info!(?peer, "TCP connection accepted");
@@ -144,6 +177,68 @@ async fn run_tcp_server(
             connection::handle_connection(stream, ecu_address, tx).await;
         });
     }
+}
+
+/// Configure the static link-local address used by both ECU variants. Do not
+/// wait for carrier; the diagnostics cable may be plugged in after startup.
+pub async fn configure_network() -> std::io::Result<()> {
+    use std::io::Error;
+    use std::time::Duration;
+    use tokio::process::Command;
+
+    const ADDRESS: &str = "169.254.16.1/16";
+    let mut iface = None;
+    for _ in 0..20 {
+        iface = std::fs::read_dir("/sys/class/net")
+            .ok()
+            .and_then(|entries| {
+                entries.flatten().find_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    (name != "lo").then_some(name)
+                })
+            });
+        if iface.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let iface = iface.as_deref().unwrap_or("eth0");
+    let link = Command::new("ip")
+        .args(["link", "set", iface, "up"])
+        .output()
+        .await?;
+    if !link.status.success() {
+        return Err(Error::other(format!(
+            "ip link set {iface} up: {}",
+            String::from_utf8_lossy(&link.stderr)
+        )));
+    }
+    let addr = Command::new("ip")
+        .args(["addr", "add", ADDRESS, "dev", iface])
+        .output()
+        .await?;
+    if !addr.status.success() {
+        // A previous app or bootloader may already have set this address.
+        let existing = Command::new("ip")
+            .args(["addr", "show", "dev", iface])
+            .output()
+            .await?;
+        if !existing.status.success()
+            || !String::from_utf8_lossy(&existing.stdout)
+                .lines()
+                .any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.next() == Some("inet") && fields.next() == Some(ADDRESS)
+                })
+        {
+            return Err(Error::other(format!(
+                "ip addr add {ADDRESS} dev {iface}: {}",
+                String::from_utf8_lossy(&addr.stderr)
+            )));
+        }
+    }
+    tracing::info!(iface, ADDRESS, "Network configured");
+    Ok(())
 }
 
 /// Try to read the MAC address of the first non-loopback interface for EID.

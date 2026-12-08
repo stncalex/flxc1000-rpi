@@ -166,68 +166,68 @@ fn check_existing_mount(
     Ok(found)
 }
 
-fn apply_candidate_result(state: &mut BootState, succesful: bool) {
+#[cfg(target_os = "linux")]
+mod supervision;
+
+fn apply_candidate_result(state: &mut BootState, reason: RollbackReason) {
     if let Some(candidate) = state.candidate {
-        if succesful {
+        if reason == RollbackReason::None && state.trial_started {
             state.active = candidate;
             state.last_update = UpdateStatus::Success;
-        } else {
+        } else if reason != RollbackReason::None {
             state.last_update = UpdateStatus::Rollback;
+        } else {
+            return;
         }
 
-        state.candidate = None;
-        state.bootloader_requested = false;
+        state.replace_candidate(None);
+        state.rollback_reason = reason;
     }
 }
 
-fn test_candidate(path: &str) -> bool {
-    eprintln!("[init] Starting candidate application: {}", path);
+#[cfg(target_os = "linux")]
+fn usable_binary(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
 
-    let mut child = match Command::new(path).spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            eprintln!("[init] Failed to start candidate: {}", e);
-            return false;
+fn start_trial(state: &BootState, binary_usable: bool) -> Result<BootState, RollbackReason> {
+    if state.trial_started {
+        return Err(RollbackReason::TrialInterrupted);
+    }
+    if !binary_usable {
+        return Err(RollbackReason::MissingBinary);
+    }
+    let mut trial = state.clone();
+    trial.trial_started = true;
+    Ok(trial)
+}
+
+#[cfg(target_os = "linux")]
+fn execute_trial(
+    state: &mut BootState,
+    command: &mut Command,
+    timeout: Duration,
+    mut persist: impl FnMut(&BootState) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    persist(state)?;
+    supervision::run_application(command, Some(timeout), || {
+        let mut confirmed = state.clone();
+        apply_candidate_result(&mut confirmed, RollbackReason::None);
+        persist(&confirmed)?;
+        *state = confirmed;
+        Ok(())
+    })
+}
+
+fn trial_failure(result: std::io::Result<()>) -> RollbackReason {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            RollbackReason::ReadinessTimeout
         }
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                eprintln!("[init] Candidate exited during startup test: {}", status);
-                return false;
-            }
-
-            Ok(None) => {
-                // Candidate is still running.
-            }
-
-            Err(e) => {
-                eprintln!("[init] Failed to check candidate: {}", e);
-                return false;
-            }
-        }
-
-        std::thread::sleep(Duration::from_millis(100));
+        _ => RollbackReason::StartupFailed,
     }
-
-    eprintln!("[init] Candidate survived startup test");
-
-    // Stop the temporary validation process.
-    if let Err(e) = child.kill() {
-        eprintln!("[init] Failed to stop candidate test process: {}", e);
-        return false;
-    }
-
-    // Reap the stopped child process.
-    if let Err(e) = child.wait() {
-        eprintln!("[init] Failed to reap candidate test process: {}", e);
-        return false;
-    }
-
-    true
 }
 
 #[cfg(target_os = "linux")]
@@ -262,9 +262,14 @@ fn recover_boot_state(
     let v2_path = app_directory.join("flxc1000-app-v2");
     let legacy_path = app_directory.join("flxc1000-app");
 
-    let v1_exists = v1_path.try_exists()?;
-    let v2_exists = v2_path.try_exists()?;
-    let legacy_exists = legacy_path.try_exists()?;
+    let occupied = |path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    let v1_exists = occupied(&v1_path)?;
+    let v2_exists = occupied(&v2_path)?;
+    let legacy_exists = occupied(&legacy_path)?;
 
     let (active, binary_path, migrate_legacy) =
         match (legacy_state, v1_exists, v2_exists, legacy_exists) {
@@ -312,7 +317,7 @@ fn hold_on_unsafe_boot_state() -> ! {
 #[cfg(target_os = "linux")]
 fn main() {
     use nix::mount::{mount, MsFlags};
-    use nix::unistd::execve;
+    use nix::unistd::{execve, getpid};
     use std::ffi::CString;
     use std::fs;
     use std::path::Path;
@@ -323,10 +328,6 @@ fn main() {
     const APP_MOUNT: &str = "/app";
     const BOOT_BINARY: &str = "/boot/flxc1000-boot";
     const MMC_TIMEOUT: Duration = Duration::from_secs(10);
-
-    fn write_boot_state(state: &BootState) -> std::io::Result<()> {
-        state.write()
-    }
 
     fn mount_pseudo_fs() {
         let _ = fs::create_dir_all("/proc");
@@ -417,6 +418,10 @@ fn main() {
         }
     }
 
+    // Older confirmed applications exec /init after persisting ECUReset.
+    if getpid().as_raw() != 1 {
+        return;
+    }
     eprintln!("[init] flxc1000-init starting as PID 1");
 
     mount_pseudo_fs();
@@ -445,95 +450,120 @@ fn main() {
         eprintln!("Succeded to start start openssh server");
     }
 
-    if let Err(e) = recover_boot_state(Path::new(BOOT_STATE_PATH), Path::new(APP_MOUNT), |path| {
-        path.to_str().map(test_candidate).unwrap_or(false)
-    }) {
+    if let Err(e) = recover_boot_state(
+        Path::new(BOOT_STATE_PATH),
+        Path::new(APP_MOUNT),
+        usable_binary,
+    ) {
         eprintln!("[init] Boot state recovery failed: {e}");
-        hold_on_unsafe_boot_state();
+        exec_binary(BOOT_BINARY);
     }
 
-    let mut boot_state =
-        match handle_bootloader_handoff(Path::new(BOOT_STATE_PATH), persist_consumed_request) {
-            HandoffOutcome::StartBootloader => {
-                eprintln!("[init] Bootloader request consumed");
-                exec_binary(BOOT_BINARY);
-            }
+    let state_path = Path::new(BOOT_STATE_PATH);
+    let (mut boot_state, skip_trial) =
+        match handle_bootloader_handoff(state_path, persist_consumed_request) {
+            HandoffOutcome::StartBootloader | HandoffOutcome::Unsafe => exec_binary(BOOT_BINARY),
             HandoffOutcome::RestartActive(slot) => {
-                let path = slot.binary_path();
-                if !Path::new(path).is_file() {
-                    eprintln!("[init] Active application binary missing: {path}");
-                    hold_on_unsafe_boot_state();
-                }
                 eprintln!("[init] Update handoff cancelled; restarting {slot:?}");
-                exec_binary(path);
+                (
+                    BootState::read().unwrap_or_else(|_| exec_binary(BOOT_BINARY)),
+                    true,
+                )
             }
-            HandoffOutcome::ContinueNormalStartup(state) => state,
-            HandoffOutcome::Unsafe => hold_on_unsafe_boot_state(),
+            HandoffOutcome::ContinueNormalStartup(state) => (state, false),
         };
+    if let Err(error) = supervision::install_signal_handlers() {
+        eprintln!("[init] Failed to install supervision signal handlers: {error}");
+        exec_binary(BOOT_BINARY);
+    }
 
-    eprintln!("[init] boot_state = {:?}", boot_state);
+    fn application_command(path: &str) -> Command {
+        let mut command = Command::new(path);
+        command
+            .env_clear()
+            .env("PATH", "/bin:/sbin")
+            .env("HOME", "/");
+        command
+    }
 
-    if let Some(candidate) = boot_state.candidate {
-        let candidate_binary = candidate.binary_path();
+    fn power_off_if_requested() {
+        if supervision::shutdown_requested() {
+            nix::unistd::sync();
+            let result = nix::sys::reboot::reboot(nix::sys::reboot::RebootMode::RB_POWER_OFF);
+            eprintln!("[init] Power off failed: {result:?}");
+            hold_on_unsafe_boot_state();
+        }
+    }
 
-        eprintln!(
-            "[init] Candidate {:?} found: {}",
-            candidate, candidate_binary
-        );
-
-        let rollback_reason = if !Path::new(candidate_binary).exists() {
-            RollbackReason::MissingBinary
-        } else if !test_candidate(candidate_binary) {
-            RollbackReason::StartupFailed
-        } else {
-            RollbackReason::None
-        };
-
-        if rollback_reason == RollbackReason::None {
-            eprintln!("[init] Candidate {:?} passed startup test", candidate);
-
-            apply_candidate_result(&mut boot_state, true);
-            boot_state.rollback_reason = RollbackReason::None;
-
-            if let Err(e) = write_boot_state(&boot_state) {
-                eprintln!("[init] Failed to save successful candidate: {}", e);
+    fn run_confirmed(mut slot: AppSlot, state_path: &Path) -> ! {
+        loop {
+            let active = slot.binary_path();
+            power_off_if_requested();
+            if !usable_binary(Path::new(active)) {
+                eprintln!("[init] No usable active application at {active}");
                 exec_binary(BOOT_BINARY);
             }
-
-            eprintln!("[init] Candidate {:?} is now active", candidate);
-        } else {
-            eprintln!(
-                "[init] Candidate {:?} failed — falling back to {:?}",
-                candidate, boot_state.active
-            );
-
-            apply_candidate_result(&mut boot_state, false);
-            boot_state.rollback_reason = rollback_reason;
-
-            if let Err(e) = write_boot_state(&boot_state) {
-                eprintln!("[init] Failed to save rollback state: {}", e);
-                exec_binary(BOOT_BINARY);
+            let result =
+                supervision::run_application(&mut application_command(active), None, || Ok(()));
+            power_off_if_requested();
+            match handle_bootloader_handoff(state_path, persist_consumed_request) {
+                HandoffOutcome::RestartActive(confirmed) => slot = confirmed,
+                HandoffOutcome::StartBootloader | HandoffOutcome::Unsafe => {
+                    exec_binary(BOOT_BINARY)
+                }
+                HandoffOutcome::ContinueNormalStartup(_) => {
+                    eprintln!(
+                        "[init] Confirmed application stopped ({result:?}); entering bootloader"
+                    );
+                    exec_binary(BOOT_BINARY);
+                }
             }
         }
     }
 
-    let active_binary = boot_state.active.binary_path();
-
-    if Path::new(active_binary).exists() {
-        eprintln!(
-            "[init] Executing active application {:?}: {}",
-            boot_state.active, active_binary
-        );
-
-        exec_binary(active_binary);
-    } else {
-        eprintln!(
-            "[init] Active application {:?} not found — falling back to bootloader",
-            boot_state.active
-        );
-
-        exec_binary(BOOT_BINARY);
+    if let Some(candidate) = boot_state.candidate.filter(|_| !skip_trial) {
+        let binary = candidate.binary_path();
+        let reason = match start_trial(&boot_state, usable_binary(Path::new(binary))) {
+            Err(reason) => reason,
+            Ok(mut trial) => {
+                let expected_trial = trial.clone();
+                let result = execute_trial(
+                    &mut trial,
+                    &mut application_command(binary),
+                    Duration::from_secs(20),
+                    |next| {
+                        if !next.trial_started && BootState::read()? != expected_trial {
+                            return Err(std::io::Error::other("boot state changed during trial"));
+                        }
+                        next.write()
+                    },
+                );
+                power_off_if_requested();
+                match handle_bootloader_handoff(state_path, persist_consumed_request) {
+                    HandoffOutcome::StartBootloader | HandoffOutcome::Unsafe => {
+                        exec_binary(BOOT_BINARY)
+                    }
+                    HandoffOutcome::RestartActive(slot) => run_confirmed(slot, state_path),
+                    HandoffOutcome::ContinueNormalStartup(_) => {}
+                }
+                if trial.candidate.is_none() {
+                    eprintln!(
+                        "[init] Confirmed application stopped ({result:?}); entering bootloader"
+                    );
+                    exec_binary(BOOT_BINARY);
+                }
+                eprintln!("[init] Candidate did not complete trial ({result:?})");
+                trial_failure(result)
+            }
+        };
+        apply_candidate_result(&mut boot_state, reason);
+        if let Err(error) = boot_state.write() {
+            eprintln!("[init] Could not persist rollback: {error}");
+            exec_binary(BOOT_BINARY);
+        }
     }
+
+    run_confirmed(boot_state.active, state_path);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -561,7 +591,8 @@ mod tests {
     fn test_succesful_update_state() {
         let mut state = BootState::parse("active=V2\ncandidate=V1\nmode=application").unwrap();
 
-        apply_candidate_result(&mut state, true);
+        state = start_trial(&state, true).unwrap();
+        apply_candidate_result(&mut state, RollbackReason::None);
 
         assert_eq!(state.active, AppSlot::V1);
         assert_eq!(state.candidate, None);
@@ -572,7 +603,7 @@ mod tests {
     fn test_rollback_state() {
         let mut state = BootState::parse("active=V2\ncandidate=V1\nmode=application\n").unwrap();
 
-        apply_candidate_result(&mut state, false);
+        apply_candidate_result(&mut state, RollbackReason::StartupFailed);
 
         assert_eq!(state.active, AppSlot::V2);
         assert_eq!(state.candidate, None);
@@ -593,7 +624,8 @@ mod tests {
     fn test_v1_to_v2_success() {
         let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
 
-        apply_candidate_result(&mut state, true);
+        state = start_trial(&state, true).unwrap();
+        apply_candidate_result(&mut state, RollbackReason::None);
 
         assert_eq!(state.active, AppSlot::V2);
         assert_eq!(state.candidate, None);
@@ -604,7 +636,7 @@ mod tests {
     fn test_v1_to_v2_rollback() {
         let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
 
-        apply_candidate_result(&mut state, false);
+        apply_candidate_result(&mut state, RollbackReason::StartupFailed);
 
         assert_eq!(state.active, AppSlot::V1);
         assert_eq!(state.candidate, None);
@@ -625,7 +657,8 @@ mod tests {
     #[test]
     fn test_update_status_persistence() {
         let mut state = BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
-        apply_candidate_result(&mut state, true);
+        state = start_trial(&state, true).unwrap();
+        apply_candidate_result(&mut state, RollbackReason::None);
 
         let restored = BootState::parse(&state.to_text()).unwrap();
         assert_eq!(restored.active, AppSlot::V2);
@@ -636,11 +669,15 @@ mod tests {
 
     #[test]
     fn test_rollback_reason_persistence() {
-        for reason in [RollbackReason::MissingBinary, RollbackReason::StartupFailed] {
+        for reason in [
+            RollbackReason::MissingBinary,
+            RollbackReason::StartupFailed,
+            RollbackReason::TrialInterrupted,
+            RollbackReason::ReadinessTimeout,
+        ] {
             let mut state =
                 BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap();
-            apply_candidate_result(&mut state, false);
-            state.rollback_reason = reason;
+            apply_candidate_result(&mut state, reason);
 
             let restored = BootState::parse(&state.to_text()).unwrap();
             assert_eq!(restored.active, AppSlot::V1);
@@ -657,8 +694,8 @@ mod tests {
         ).unwrap();
         assert_eq!(state.rollback_reason, RollbackReason::StartupFailed);
 
-        apply_candidate_result(&mut state, true);
-        state.rollback_reason = RollbackReason::None;
+        state = start_trial(&state, true).unwrap();
+        apply_candidate_result(&mut state, RollbackReason::None);
 
         let restored = BootState::parse(&state.to_text()).unwrap();
         assert_eq!(restored.active, AppSlot::V2);
@@ -939,53 +976,161 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_candidate_accepts_running_application() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("flxc-good-{}", std::process::id()));
-
-        std::fs::write(&path, "#!/bin/sh\nexec sleep 10\n").unwrap();
-
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&path, permissions).unwrap();
-
-        let result = test_candidate(path.to_str().unwrap());
-
-        std::fs::remove_file(&path).unwrap();
-
-        assert!(result, "Working candidate should be accepted");
+    fn test_candidate_confirmation_commits_running_child() {
+        let mut state = pending_trial();
+        let mut writes = Vec::new();
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf R >&0; test \"$(dd bs=1 count=1 2>/dev/null)\" = C",
+        ]);
+        execute_trial(&mut state, &mut command, Duration::from_secs(3), |state| {
+            writes.push(state.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].active, AppSlot::V1);
+        assert!(writes[0].trial_started);
+        assert_eq!(writes[1].active, AppSlot::V2);
+        assert!(!writes[1].trial_started);
+        assert_eq!(writes[1], state);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_candidate_rejects_crashing_application() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("flxc-bad-{}", std::process::id()));
-
-        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
-
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&path, permissions).unwrap();
-
-        let result = test_candidate(path.to_str().unwrap());
-
-        std::fs::remove_file(&path).unwrap();
-
-        assert!(!result, "Crashing candidate should be rejected");
+    fn test_candidate_exit_after_old_window_rolls_back() {
+        let mut state = pending_trial();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 2.1; exit 1"]);
+        let result = execute_trial(&mut state, &mut command, Duration::from_secs(8), |state| {
+            assert!(state.trial_started);
+            Ok(())
+        });
+        apply_candidate_result(&mut state, trial_failure(result));
+        assert_eq!(state.active, AppSlot::V1);
+        assert_eq!(state.rollback_reason, RollbackReason::StartupFailed);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
 
-    fn test_candidate_rejects_missing_applications() {
-        let result = test_candidate("/tmp/flxc1000-nonexistent-test-application");
+    fn test_candidate_cannot_be_executed() {
+        let mut state = pending_trial();
+        let result = execute_trial(
+            &mut state,
+            &mut Command::new("/dev/null"),
+            Duration::from_secs(1),
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        apply_candidate_result(&mut state, trial_failure(result));
+        assert_eq!(state.active, AppSlot::V1);
+        assert_eq!(state.rollback_reason, RollbackReason::StartupFailed);
+    }
 
-        assert!(!result, "Missing candidate should be rejected");
+    fn pending_trial() -> BootState {
+        start_trial(
+            &BootState::parse("active=V1\ncandidate=V2\nmode=application\n").unwrap(),
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_attempt_limit_after_reload() {
+        let mut state = BootState::parse(&pending_trial().to_text()).unwrap();
+        let reason = start_trial(&state, true).unwrap_err();
+        apply_candidate_result(&mut state, reason);
+        assert_eq!(state.rollback_reason, RollbackReason::TrialInterrupted);
+        assert_eq!(state.active, AppSlot::V1);
+        assert!(!state.trial_started);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_confirmed_trial_can_request_bootloader_after_ack() {
+        use std::{fs, time::SystemTime};
+
+        let directory = std::env::temp_dir().join(format!(
+            "flxc-trial-reset-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("boot_state");
+        let mut trial = pending_trial();
+        let mut command = Command::new("/bin/sh");
+        // Model the app's post-ack mode-only write, followed by its reset exit.
+        command.args(["-ec", "printf R >&0; test \"$(dd bs=1 count=1 2>/dev/null)\" = C; sed s/mode=application/mode=bootloader/ \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"", "trial-reset"]).arg(&path);
+        execute_trial(&mut trial, &mut command, Duration::from_secs(3), |state| {
+            state.write_to_path(&path)
+        })
+        .unwrap();
+        assert!(matches!(
+            handle_bootloader_handoff(&path, persist_consumed_request),
+            HandoffOutcome::StartBootloader
+        ));
+        assert_eq!(BootState::read_from_path(&path).unwrap(), trial);
+        assert_eq!(trial.last_update, UpdateStatus::Success);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_timeout_and_invalid_readiness() {
+        for (script, expected) in [
+            ("exec sleep 10", std::io::ErrorKind::TimedOut),
+            (
+                "printf X >&0; exec sleep 10",
+                std::io::ErrorKind::InvalidData,
+            ),
+            (
+                "printf RR >&0; exec sleep 10",
+                std::io::ErrorKind::InvalidData,
+            ),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let mut state = pending_trial();
+            let result = execute_trial(
+                &mut state,
+                &mut command,
+                Duration::from_millis(500),
+                |state| {
+                    assert!(state.trial_started);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), expected);
+            assert_eq!(state.active, AppSlot::V1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_persistence_failure_prevents_trial_or_commit() {
+        for fail_first in [true, false] {
+            let mut state = pending_trial();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf R >&0; exec sleep 10"]);
+            let mut writes = 0;
+            let error = execute_trial(&mut state, &mut command, Duration::from_secs(3), |_| {
+                writes += 1;
+                if writes == 1 && !fail_first {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("injected persistence failure"))
+                }
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "injected persistence failure");
+            assert_eq!(writes, if fail_first { 1 } else { 2 });
+            assert_eq!(state, pending_trial());
+        }
     }
 
     #[test]

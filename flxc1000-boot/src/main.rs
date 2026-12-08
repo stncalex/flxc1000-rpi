@@ -29,7 +29,7 @@ use ace_sim::io::{InboundFrame, NodeAddress};
 
 use flxc1000_boot_state::{AppSlot, BootState, BOOT_STATE_PATH};
 
-use flxc1000_doip::server::{get_mac_address, DoipConfig, DoipServer};
+use flxc1000_doip::server::{configure_network, get_mac_address, DoipConfig, DoipServer};
 use flxc1000_doip::DoipEvent;
 
 const ECU_ADDRESS: u16 = 0x1000;
@@ -121,6 +121,10 @@ fn decode_download_size(address: &[u8], size: &[u8], dfi: u8) -> Result<usize, B
 }
 
 fn app_partition_is_mounted(mountinfo: &str) -> bool {
+    writable_partition_is_mounted(mountinfo, "/app", "/dev/mmcblk0p2")
+}
+
+fn writable_partition_is_mounted(mountinfo: &str, mount: &str, device: &str) -> bool {
     let mut found = false;
     for line in mountinfo.lines() {
         let Some((before, after)) = line.split_once(" - ") else {
@@ -128,7 +132,7 @@ fn app_partition_is_mounted(mountinfo: &str) -> bool {
         };
         let mut fields = before.split_whitespace();
         let root = fields.nth(3);
-        if fields.next() != Some("/app") {
+        if fields.next() != Some(mount) {
             continue;
         }
         let mut details = after.split_whitespace();
@@ -138,7 +142,7 @@ fn app_partition_is_mounted(mountinfo: &str) -> bool {
                 .next()
                 .is_some_and(|options| options.split(',').any(|opt| opt == "rw"))
             || details.next() != Some("ext4")
-            || details.next() != Some("/dev/mmcblk0p2")
+            || details.next() != Some(device)
             || !details
                 .next()
                 .is_some_and(|options| options.split(',').any(|opt| opt == "rw"))
@@ -150,7 +154,7 @@ fn app_partition_is_mounted(mountinfo: &str) -> bool {
     found
 }
 
-fn check_download_capacity(expected_size: usize) -> Result<(), BuiltinNrc> {
+fn check_update_mounts() -> Result<(), BuiltinNrc> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
         tracing::error!(%error, "Failed to inspect mounts before download");
         BuiltinNrc::ConditionsNotCorrect
@@ -159,7 +163,15 @@ fn check_download_capacity(expected_size: usize) -> Result<(), BuiltinNrc> {
         tracing::warn!("Expected writable application partition is not mounted at /app");
         return Err(BuiltinNrc::ConditionsNotCorrect);
     }
+    if !writable_partition_is_mounted(&mountinfo, "/data", "/dev/mmcblk0p3") {
+        tracing::warn!("Expected writable state partition is not mounted at /data");
+        return Err(BuiltinNrc::ConditionsNotCorrect);
+    }
+    Ok(())
+}
 
+fn check_download_capacity(expected_size: usize) -> Result<(), BuiltinNrc> {
+    check_update_mounts()?;
     let stats = nix::sys::statvfs::statvfs("/app").map_err(|error| {
         tracing::error!(%error, "Failed to read application partition capacity");
         BuiltinNrc::ConditionsNotCorrect
@@ -171,6 +183,67 @@ fn check_download_capacity(expected_size: usize) -> Result<(), BuiltinNrc> {
         u64::from(stats.blocks_available()),
         u64::from(stats.fragment_size()),
     )
+}
+
+/// If the active slot is unknown, bootstrap only completely vacant storage.
+/// V1 is a vacant reservation, not a selection of an existing application.
+fn state_for_download(
+    path: &std::path::Path,
+    app_directory: &std::path::Path,
+) -> std::io::Result<BootState> {
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+
+    let present = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => true,
+        Ok(_) => return Err(Error::other("boot state is not a regular file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let contents = if present { fs::read(path)? } else { Vec::new() };
+    if let Ok(text) = std::str::from_utf8(&contents) {
+        if let Ok(state) = BootState::parse(text) {
+            if state.bootloader_requested {
+                return Err(Error::other("bootloader request was not consumed"));
+            }
+            return Ok(state);
+        }
+    }
+    for name in ["flxc1000-app-v1", "flxc1000-app-v2", "flxc1000-app"] {
+        match fs::symlink_metadata(app_directory.join(name)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(Error::other(
+                    "unknown active slot; repair boot state manually",
+                ))
+            }
+        }
+    }
+    if !contents.is_empty() {
+        let backup = path.with_file_name("boot_state.recovery-backup");
+        match fs::hard_link(path, &backup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                // Retry safely after an interrupted repair. Keep any unrelated backup.
+                if !fs::symlink_metadata(&backup)?.is_file() || fs::read(&backup)? != contents {
+                    return Err(Error::other(
+                        "different boot state recovery backup already exists",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        File::open(backup)?.sync_all()?;
+        File::open(
+            path.parent()
+                .ok_or_else(|| Error::other("missing state directory"))?,
+        )?
+        .sync_all()?;
+    }
+    let state = BootState::initial();
+    state.write_to_path(path)?;
+    Ok(state)
 }
 
 fn validate_download_capacity(
@@ -191,7 +264,7 @@ fn create_staged_download(path: &std::path::Path) -> std::io::Result<File> {
 fn clear_candidate(state: &mut BootState, path: &std::path::Path) -> std::io::Result<()> {
     let mut updated = state.clone();
 
-    updated.candidate = None;
+    updated.replace_candidate(None);
 
     write_boot_state_to_path(&updated, path)?;
 
@@ -369,12 +442,14 @@ impl ServerHandler for BootHandler {
         let expected_size = decode_download_size(memory_address, memory_size, compression_method)?;
         check_download_capacity(expected_size)?;
 
-        let boot_state_contents = std::fs::read_to_string(BOOT_STATE_PATH).map_err(|e| {
-            tracing::error!(error = %e, "Failed to read boot state");
+        let boot_state = state_for_download(
+            std::path::Path::new(BOOT_STATE_PATH),
+            std::path::Path::new("/app"),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "Cannot prepare boot state for download");
             BuiltinNrc::GeneralProgrammingFailure
         })?;
-
-        let boot_state = parse_boot_state_for_update(&boot_state_contents)?;
 
         let target_slot = boot_state.active.other();
 
@@ -537,6 +612,8 @@ impl ServerHandler for BootHandler {
             return Err(BuiltinNrc::GeneralProgrammingFailure);
         }
 
+        check_update_mounts()?;
+
         // 3. Sync the downloaded data to storage.
         file.sync_all().map_err(|e| {
             tracing::error!(
@@ -622,7 +699,7 @@ impl ServerHandler for BootHandler {
             })?;
 
         // 10. Mark the completed application as candidate.
-        boot_state.candidate = Some(target_slot);
+        boot_state.replace_candidate(Some(target_slot));
 
         write_boot_state_atomically(&boot_state).map_err(|e| {
             tracing::error!(
@@ -787,6 +864,12 @@ async fn main() {
         ECU_ADDRESS
     );
 
+    // On cold boots there is no app to bring up the interface. Retry without
+    // exiting PID 1 if enumeration or configuration temporarily fails.
+    while let Err(error) = configure_network().await {
+        tracing::error!(%error, "Bootloader network initialization failed; retrying");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
     let mac = get_mac_address();
     tracing::info!(
         "EID (MAC): {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -799,8 +882,15 @@ async fn main() {
     );
 
     let doip_config = DoipConfig::new(ECU_ADDRESS, VIN).with_eid(mac);
-    let doip = DoipServer::new(doip_config);
-    let mut uds_rx = doip.run().await.expect("Failed to start DoIP server");
+    let mut uds_rx = loop {
+        match DoipServer::new(doip_config.clone()).run().await {
+            Ok(receiver) => break receiver,
+            Err(error) => {
+                tracing::error!(%error, "Bootloader DoIP startup failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    };
 
     let shared = Arc::new(SharedState {
         pending_reset: AtomicU8::new(RESET_NONE),
@@ -970,6 +1060,75 @@ async fn main() {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn recovery_fixture(name: &str) -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("flxc-wp5-{name}-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn recovery_download_repairs_vacant_storage_and_archives_invalid_state() {
+        let directory = recovery_fixture("vacant");
+        let path = directory.join("boot_state");
+        for contents in [None, Some(&b""[..]), Some(&b"invalid\xff"[..])] {
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            let state = state_for_download(&path, &directory).unwrap();
+            assert_eq!(state.active.other(), AppSlot::V2);
+            assert_eq!(BootState::read_from_path(&path).unwrap(), state);
+        }
+        assert_eq!(
+            std::fs::read(directory.join("boot_state.recovery-backup")).unwrap(),
+            b"invalid\xff"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_refuses_unknown_occupied_slots_but_accepts_valid_state() {
+        let directory = recovery_fixture("occupied");
+        let path = directory.join("boot_state");
+        std::fs::write(directory.join("flxc1000-app-v1"), b"v1").unwrap();
+        std::fs::write(directory.join("flxc1000-app-v2"), b"v2").unwrap();
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(state_for_download(&path, &directory).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+        let state = BootState::initial();
+        state.write_to_path(&path).unwrap();
+        assert_eq!(state_for_download(&path, &directory).unwrap(), state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_fails_when_state_cannot_be_persisted_or_backed_up() {
+        let directory = recovery_fixture("persistence");
+        assert!(state_for_download(&directory.join("missing/boot_state"), &directory).is_err());
+        let path = directory.join("boot_state");
+        std::fs::write(&path, b"invalid").unwrap();
+        std::fs::write(directory.join("boot_state.recovery-backup"), b"other").unwrap();
+        assert!(state_for_download(&path, &directory).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_requires_expected_writable_state_mount() {
+        for (root, source, options, expected) in [
+            ("/", "/dev/mmcblk0p3", "rw", true),
+            ("/other", "/dev/mmcblk0p3", "rw", false),
+            ("/", "/dev/mmcblk0p3", "ro", false),
+            ("/", "/dev/mmcblk0p2", "rw", false),
+        ] {
+            let entry = format!("36 25 179:3 {root} /data {options} - ext4 {source} {options}\n");
+            assert_eq!(
+                writable_partition_is_mounted(&entry, "/data", "/dev/mmcblk0p3"),
+                expected
+            );
+        }
+    }
 
     const TEST_TRANSFER_OWNER: u64 = 1;
     const TEST_OTHER_CONNECTION: u64 = 2;
@@ -1397,6 +1556,7 @@ mod test {
         let mut state = BootState {
             active: AppSlot::V2,
             candidate: Some(AppSlot::V1),
+            trial_started: false,
             bootloader_requested: false,
             last_update: flxc1000_boot_state::UpdateStatus::Rollback,
             rollback_reason: flxc1000_boot_state::RollbackReason::StartupFailed,
@@ -2009,6 +2169,7 @@ mod test {
         let mut state = BootState {
             active: AppSlot::V2,
             candidate: Some(AppSlot::V1),
+            trial_started: false,
             bootloader_requested: false,
             last_update: flxc1000_boot_state::UpdateStatus::Rollback,
             rollback_reason: flxc1000_boot_state::RollbackReason::MissingBinary,
